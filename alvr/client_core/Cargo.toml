@@ -10,6 +10,7 @@ license.workspace = true
 crate-type = ["rlib", "staticlib", "cdylib"]
 
 [features]
+endpoint-test = []
 link-stdcpp-shared = []
 default = ["link-stdcpp-shared"]
 

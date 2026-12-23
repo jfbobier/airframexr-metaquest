@@ -1,3 +1,4 @@
+#[cfg(feature = "endpoint-test")]
 use super::picture_history::PictureHistory;
 use alvr_packets::picture::PictureKind;
 use super::VideoDecoderConfig;
@@ -43,6 +44,7 @@ impl<T> Deref for FakeThreadSafe<T> {
 type SharedMediaCodec = Arc<FakeThreadSafe<MediaCodec>>;
 
 pub struct VideoDecoderSink {
+    #[cfg(feature = "endpoint-test")]
     history: Arc<Mutex<PictureHistory>>,
     inner: Arc<Mutex<Option<SharedMediaCodec>>>,
 }
@@ -51,7 +53,7 @@ unsafe impl Send for VideoDecoderSink {}
 
 impl VideoDecoderSink {
     // Block until the buffer has been written or timeout is reached. Returns false if timeout.
-    pub fn push_frame_nal(&mut self, timestamp: Duration, data: &[u8], kind: PictureKind) -> Result<bool> {
+    pub fn push_frame_nal(&mut self, timestamp: Duration, data: &[u8], _kind: PictureKind) -> Result<bool> {
         let Some(decoder) = &*self.inner.lock() else {
             // This might happen only during destruction
             return Ok(false);
@@ -72,9 +74,10 @@ impl VideoDecoderSink {
                 // to other Durations
                 decoder.queue_input_buffer(buffer, 0, data.len(), timestamp.as_nanos() as _, 0)?;
                 // Never stall input for an optional hint. A missing association means FIFO.
-                if kind != PictureKind::Unknown {
+                #[cfg(feature = "endpoint-test")]
+                if _kind != PictureKind::Unknown {
                     if let Some(mut history) = self.history.try_lock() {
-                        history.record(timestamp, kind);
+                        history.record(timestamp, _kind);
                     }
                 }
 
@@ -95,6 +98,7 @@ unsafe impl Send for QueuedImage {}
 
 // Access the image queue synchronously.
 pub struct VideoDecoderSource {
+    #[cfg(feature = "endpoint-test")]
     history: Arc<Mutex<PictureHistory>>,
     running: Arc<RelaxedAtomic>,
     dequeue_thread: Option<JoinHandle<()>>,
@@ -124,6 +128,9 @@ impl VideoDecoderSource {
         if self.buffering_running_average > self.config.max_buffering_frames as f32 {
             // Android owns the buffering threshold. Only change the victim of a
             // compulsory trim, after releasing the previously displayed image.
+            #[cfg(not(feature = "endpoint-test"))]
+            let index = 0;
+            #[cfg(feature = "endpoint-test")]
             let index = if image_queue_lock.len() == 3 {
                 self.history.try_lock().map_or(0, |h| {
                     h.victim([0, 1, 2].map(|i| image_queue_lock[i].timestamp))
@@ -435,12 +442,15 @@ pub fn video_decoder_split(
         }
     }
 
+    #[cfg(feature = "endpoint-test")]
     let history = Arc::new(Mutex::new(PictureHistory::default()));
     let sink = VideoDecoderSink {
+        #[cfg(feature = "endpoint-test")]
         history: Arc::clone(&history),
         inner: decoder_sink,
     };
     let source = VideoDecoderSource {
+        #[cfg(feature = "endpoint-test")]
         history,
         running,
         dequeue_thread: Some(dequeue_thread),

@@ -363,6 +363,9 @@ pub fn build_android_client(profile: Profile) {
         Profile::Release => flags.push("--release"),
         Profile::Debug => (),
     }
+    if env::var("AIRFRAMEXR_ENDPOINT_TEST").as_deref() == Ok("1") {
+        flags.extend(["--features", "endpoint-test"]);
+    }
     let flags_ref = &flags;
 
     const ARTIFACT_NAME: &str = "alvr_client_android";

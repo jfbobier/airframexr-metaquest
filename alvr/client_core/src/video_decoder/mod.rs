@@ -1,6 +1,6 @@
 #[cfg(target_os = "android")]
 mod android;
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(all(target_os = "android", feature = "endpoint-test"), test))]
 mod picture_history;
 
 use alvr_common::anyhow::Result;
