@@ -773,6 +773,7 @@ fn connection_pipeline(
     let stream_config_packet = alvr_packets::encode_stream_config(
         session_manager_lock.session(),
         &NegotiatedStreamingConfig {
+            airframexr_picture_kind: None,
             view_resolution: stream_view_resolution,
             refresh_rate_hint: fps,
             game_audio_sample_rate,

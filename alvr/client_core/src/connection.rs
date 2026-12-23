@@ -16,7 +16,7 @@ use alvr_common::{
 };
 use alvr_packets::{
     ClientConnectionResult, ClientControlPacket, ClientStatistics, Haptics, RealTimeConfig,
-    ServerControlPacket, StreamConfigPacket, Tracking, VideoPacketHeader,
+    ServerControlPacket, StreamConfigPacket, Tracking,
     VideoStreamingCapabilities, AUDIO, HAPTICS, STATISTICS, TRACKING, VIDEO,
 };
 use alvr_session::{settings_schema::Switch, BitrateMode, SocketProtocol};
@@ -63,7 +63,7 @@ const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
 
 const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
 
-pub type DecoderCallback = dyn FnMut(Duration, &[u8]) -> bool + Send;
+pub type DecoderCallback = dyn FnMut(Duration, &[u8], alvr_packets::picture::PictureKind) -> bool + Send;
 
 #[derive(Default)]
 pub struct ConnectionContext {
@@ -231,6 +231,7 @@ fn connection_pipeline(
             server_ip,
             streaming_capabilities: Some(
                 alvr_packets::encode_video_streaming_capabilities(&VideoStreamingCapabilities {
+                    airframexr_picture_kind: Some(alvr_packets::picture::VERSION),
                     default_view_resolution: capabilities.default_view_resolution,
                     supported_refresh_rates: capabilities.refresh_rates,
                     microphone_sample_rate,
@@ -261,6 +262,8 @@ fn connection_pipeline(
 
     let settings = stream_config.settings;
     let negotiated_config = stream_config.negotiated_config;
+    let picture_kind_v1 =
+        negotiated_config.airframexr_picture_kind == Some(alvr_packets::picture::VERSION);
 
     // What the streamer asks for, to compare with what arrives (welcome panel)
     crate::set_last_requested_mbps(match &settings.video.bitrate.mode {
@@ -343,7 +346,7 @@ fn connection_pipeline(
     info!("Connected to server");
 
     let mut video_receiver =
-        stream_socket.subscribe_to_stream::<VideoPacketHeader>(VIDEO, MAX_UNREAD_PACKETS);
+        stream_socket.subscribe_to_stream::<alvr_packets::picture::WireHeader>(VIDEO, MAX_UNREAD_PACKETS);
     let mut game_audio_receiver = stream_socket.subscribe_to_stream(AUDIO, MAX_UNREAD_PACKETS);
     let tracking_sender = stream_socket.request_stream(TRACKING);
     let mut haptics_receiver =
@@ -362,6 +365,10 @@ fn connection_pipeline(
                     Err(ConnectionError::Other(_)) => return,
                 };
                 let Ok((header, nal)) = data.get() else {
+                    return;
+                };
+                let Some((header, picture_kind)) = header.decode(picture_kind_v1) else {
+                    // Treat malformed framing as a stream error, just like an invalid legacy bool.
                     return;
                 };
                 bandwidth.add(nal.len());
@@ -385,7 +392,7 @@ fn connection_pipeline(
                         .decoder_callback
                         .lock()
                         .as_mut()
-                        .is_some_and(|callback| callback(header.timestamp, nal));
+                        .is_some_and(|callback| callback(header.timestamp, nal, picture_kind));
 
                     if !submitted {
                         stream_corrupted = true;

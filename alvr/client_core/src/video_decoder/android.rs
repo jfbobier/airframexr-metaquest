@@ -1,3 +1,5 @@
+use super::picture_history::PictureHistory;
+use alvr_packets::picture::PictureKind;
 use super::VideoDecoderConfig;
 use alvr_common::{
     anyhow::{anyhow, bail, Context, Result},
@@ -41,6 +43,7 @@ impl<T> Deref for FakeThreadSafe<T> {
 type SharedMediaCodec = Arc<FakeThreadSafe<MediaCodec>>;
 
 pub struct VideoDecoderSink {
+    history: Arc<Mutex<PictureHistory>>,
     inner: Arc<Mutex<Option<SharedMediaCodec>>>,
 }
 
@@ -48,7 +51,7 @@ unsafe impl Send for VideoDecoderSink {}
 
 impl VideoDecoderSink {
     // Block until the buffer has been written or timeout is reached. Returns false if timeout.
-    pub fn push_frame_nal(&mut self, timestamp: Duration, data: &[u8]) -> Result<bool> {
+    pub fn push_frame_nal(&mut self, timestamp: Duration, data: &[u8], kind: PictureKind) -> Result<bool> {
         let Some(decoder) = &*self.inner.lock() else {
             // This might happen only during destruction
             return Ok(false);
@@ -68,6 +71,12 @@ impl VideoDecoderSink {
                 // complete precision, so when converted back to Duration it can compare correctly
                 // to other Durations
                 decoder.queue_input_buffer(buffer, 0, data.len(), timestamp.as_nanos() as _, 0)?;
+                // Never stall input for an optional hint. A missing association means FIFO.
+                if kind != PictureKind::Unknown {
+                    if let Some(mut history) = self.history.try_lock() {
+                        history.record(timestamp, kind);
+                    }
+                }
 
                 Ok(true)
             }
@@ -86,6 +95,7 @@ unsafe impl Send for QueuedImage {}
 
 // Access the image queue synchronously.
 pub struct VideoDecoderSource {
+    history: Arc<Mutex<PictureHistory>>,
     running: Arc<RelaxedAtomic>,
     dequeue_thread: Option<JoinHandle<()>>,
     image_queue: Arc<Mutex<VecDeque<QueuedImage>>>,
@@ -112,7 +122,16 @@ impl VideoDecoderSource {
             * self.config.buffering_history_weight
             + image_queue_lock.len() as f32 * (1. - self.config.buffering_history_weight);
         if self.buffering_running_average > self.config.max_buffering_frames as f32 {
-            image_queue_lock.pop_front();
+            // Android owns the buffering threshold. Only change the victim of a
+            // compulsory trim, after releasing the previously displayed image.
+            let index = if image_queue_lock.len() == 3 {
+                self.history.try_lock().map_or(0, |h| {
+                    h.victim([0, 1, 2].map(|i| image_queue_lock[i].timestamp))
+                })
+            } else {
+                0
+            };
+            image_queue_lock.remove(index);
         }
 
         if let Some(queued_image) = image_queue_lock.front_mut() {
@@ -207,9 +226,13 @@ fn decoder_lifecycle(
         move |image_reader| {
             let mut image_queue_lock = image_queue.lock();
 
+            // get_frame grants a borrow until the next dequeue. Never recycle that
+            // AHardwareBuffer on the ImageReader thread, even on a decode error.
+            let borrowed = usize::from(image_queue_lock.front().is_some_and(|q| q.in_use));
+
             if image_queue_lock.len() > available_buffering_frames {
                 warn!("Video frame queue overflow!");
-                image_queue_lock.pop_front();
+                image_queue_lock.remove(borrowed);
             }
 
             match image_reader.acquire_next_image() {
@@ -229,12 +252,12 @@ fn decoder_lifecycle(
                 Ok(e) => {
                     error!("ImageReader error: {e:?}");
 
-                    image_queue_lock.pop_front();
+                    image_queue_lock.remove(borrowed);
                 }
                 Err(e) => {
                     error!("ImageReader error: {e}");
 
-                    image_queue_lock.clear();
+                    image_queue_lock.truncate(borrowed);
                 }
             }
         }
@@ -412,10 +435,13 @@ pub fn video_decoder_split(
         }
     }
 
+    let history = Arc::new(Mutex::new(PictureHistory::default()));
     let sink = VideoDecoderSink {
+        history: Arc::clone(&history),
         inner: decoder_sink,
     };
     let source = VideoDecoderSource {
+        history,
         running,
         dequeue_thread: Some(dequeue_thread),
         image_queue,

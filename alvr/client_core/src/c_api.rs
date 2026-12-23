@@ -611,7 +611,7 @@ pub extern "C" fn alvr_set_decoder_input_callback(
     let callback_context = CallbackContext(callback_context);
 
     if let Some(context) = &*CLIENT_CORE_CONTEXT.lock() {
-        context.set_decoder_input_callback(Box::new(move |timestamp, buffer| {
+        context.set_decoder_input_callback(Box::new(move |timestamp, buffer, _kind| {
             // Make sure to capture the struct itself instead of just the pointer to make the
             // borrow checker happy
             let callback_context = &callback_context;
@@ -781,7 +781,7 @@ pub extern "C" fn alvr_create_decoder(config: AlvrDecoderConfig) {
     *DECODER_SOURCE.lock() = Some(source);
 
     if let Some(context) = &*CLIENT_CORE_CONTEXT.lock() {
-        context.set_decoder_input_callback(Box::new(move |timestamp, buffer| {
+        context.set_decoder_input_callback(Box::new(move |timestamp, buffer, _kind| {
             sink.push_nal(timestamp, buffer)
         }));
     }

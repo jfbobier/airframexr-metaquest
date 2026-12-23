@@ -1,5 +1,7 @@
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(any(target_os = "android", test))]
+mod picture_history;
 
 use alvr_common::anyhow::Result;
 use alvr_session::{CodecType, MediacodecProperty};
@@ -24,9 +26,14 @@ impl VideoDecoderSink {
     // returns true if frame has been successfully enqueued
     #[allow(unused_variables)]
     pub fn push_nal(&mut self, timestamp: Duration, nal: &[u8]) -> bool {
+        self.push_with_kind(timestamp, nal, alvr_packets::picture::PictureKind::Unknown)
+    }
+
+    #[allow(unused_variables)]
+    pub fn push_with_kind(&mut self, timestamp: Duration, nal: &[u8], kind: alvr_packets::picture::PictureKind) -> bool {
         #[cfg(target_os = "android")]
         {
-            alvr_common::show_err(self.inner.push_frame_nal(timestamp, nal)).unwrap_or(false)
+            alvr_common::show_err(self.inner.push_frame_nal(timestamp, nal, kind)).unwrap_or(false)
         }
         #[cfg(not(target_os = "android"))]
         false
