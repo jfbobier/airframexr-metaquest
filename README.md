@@ -72,16 +72,16 @@ absence of warnings is not proof that the raw Vulkan code is correct); any field
 
 ## Install (sideload)
 
-Download the APK from the [releases](https://github.com/jfbobier/airframexr-metaquest/releases). It is signed with a debug key and its
-package name is `airframexr.client`, so it installs next to a stock ALVR client. Pairing is stored per package: the first time, pair
-it from the streamer ("Find headset...").
+Download the [signed Quest 2.1.0 APK](https://github.com/jfbobier/airframexr-metaquest/releases/tag/quest-v2.1.0) and its SHA-256 checksum. The package is `airframexr.client`, so it can coexist with the stock ALVR app.
 
-```
-adb install -r airframexr-quest-1.5.1.apk
+- **New install or GitHub 1.5.1.** The 1.5.1 and 2.1.0 APKs share the AirFrameXR signing certificate. Use the command below to install or update in place.
+- **GitHub 1.5.0 or a debug build.** These use a different certificate. [Android requires a fresh install](https://developer.android.com/google/play/app-updates) when the signatures differ. Record your height offset first. Uninstalling clears local settings and pairing.
+
+```sh
+adb install -r airframexr-quest-2.1.0.apk
 ```
 
-Then start the AirFrameXR streamer on the PC and start the app (it appears as **AirFrameXR**). It pairs with the AirFrameXR streamer
-and is not meant for a stock ALVR server.
+For first pairing, launch AirFrameXR on the headset, then click **Find headset** in the AirFrameXR streamer on the PC and choose the headset ID shown in the lobby.
 
 ## Build
 
@@ -97,7 +97,7 @@ cargo xtask build-client --release            # build/alvr_client_android/alvr_c
 ```
 
 The SPIR-V of the staging shaders is committed; `alvr/graphics/resources/compile_staging_shaders.sh` regenerates it with the NDK's
-`glslc`. The app version (1.5.1, which cargo-apk turns into the Android `versionName`) is the `alvr_client_openxr` crate's version in
+`glslc`. The app version (2.1.0, which cargo-apk turns into the Android `versionName`) is the `alvr_client_openxr` crate's version in
 `alvr/client_openxr/Cargo.toml`. The ALVR protocol version the streamer checks is `alvr_common`'s, still 20.14.1.
 
 ## Credits
