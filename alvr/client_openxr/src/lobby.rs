@@ -2,7 +2,6 @@ use crate::{
     graphics::{self, ProjectionLayerAlphaConfig, ProjectionLayerBuilder},
     interaction::{self, InteractionContext},
 };
-use alvr_client_core::HEIGHT_OFFSET_RANGE_CM;
 use alvr_common::{
     glam::{UVec2, Vec3},
     parking_lot::RwLock,
@@ -10,7 +9,7 @@ use alvr_common::{
 };
 use alvr_graphics::{
     panel_hit, GraphicsContext, LobbyPointer, LobbyRenderer, LobbyViewParams, PanelButton,
-    PanelState, SDR_FORMAT_VK,
+    PanelPage, PanelState, SDR_FORMAT_VK,
 };
 use openxr as xr;
 use std::{
@@ -35,9 +34,56 @@ struct Pointer {
     hit_point: Vec3,
     button: Option<PanelButton>,
     pressed: bool,
+    just_pressed: bool,
+    hand_idx: usize,
 }
 
-// todo: add interaction?
+#[derive(Default)]
+struct PanelInput {
+    active: Option<(usize, PanelButton)>,
+    repeat_at: Option<Instant>,
+}
+
+impl PanelInput {
+    fn update(&mut self, panel: &mut PanelState, pointers: &[Pointer], now: Instant) {
+        // A new click wins. Otherwise keep a held button on its original controller.
+        let chosen = pointers
+            .iter()
+            .filter(|p| p.button.is_some())
+            .max_by_key(|p| {
+                (
+                    p.just_pressed,
+                    p.pressed && self.active.is_some_and(|(i, _)| p.hand_idx == i),
+                    p.pressed,
+                )
+            });
+        let held = chosen
+            .filter(|p| p.pressed)
+            .and_then(|p| p.button.map(|b| (p.hand_idx, b)));
+        let page = panel.page;
+        if let Some((_, button)) = held.filter(|_| chosen.is_some_and(|p| p.just_pressed)) {
+            panel.activate(button);
+            self.active = held;
+            self.repeat_at = button.repeats().then(|| now + REPEAT_DELAY);
+        } else if held != self.active {
+            *self = Self::default();
+        } else if let (Some((_, button)), Some(due)) = (held, self.repeat_at) {
+            if now >= due {
+                panel.activate(button);
+                self.repeat_at = Some(now + REPEAT_INTERVAL);
+            }
+        }
+        // Wi-Fi and Back overlap. A held trigger must not click through a page change.
+        if panel.page != page {
+            *self = Self::default();
+            panel.hovered = None;
+        } else {
+            panel.hovered = chosen.and_then(|p| p.button);
+        }
+        panel.pressed = self.active.map(|(_, b)| b);
+    }
+}
+
 pub struct Lobby {
     xr_session: xr::Session<xr::Vulkan>,
     interaction_ctx: Arc<RwLock<InteractionContext>>,
@@ -51,9 +97,7 @@ pub struct Lobby {
     panel_state: PanelState,
     drawn_panel_state: PanelState,
     offset_unsaved: bool,
-    active_button: Option<PanelButton>,
-    press_start: Instant,
-    last_repeat: Instant,
+    input: PanelInput,
     last_height_readout: Option<Instant>,
     last_wifi_read: Option<Instant>,
     trigger_down: [bool; 2],
@@ -83,10 +127,8 @@ impl Lobby {
         ];
 
         let mut panel_state = PanelState {
-            offset_cm: alvr_client_core::height_offset_cm(),
-            last_session: alvr_client_core::last_session().map(|s| (s.width, s.height, s.hz)),
-            last_bandwidth_mbps: alvr_client_core::last_bandwidth_mbps(),
-            requested_mbps: alvr_client_core::last_requested_mbps(),
+            heights: alvr_client_core::height_presets(),
+            last_session: alvr_client_core::last_session(),
             ..Default::default()
         };
         panel_state.set_hud_message(initial_hud_message);
@@ -122,9 +164,7 @@ impl Lobby {
             drawn_panel_state: panel_state.clone(),
             panel_state,
             offset_unsaved: false,
-            active_button: None,
-            press_start: Instant::now(),
-            last_repeat: Instant::now(),
+            input: PanelInput::default(),
             last_height_readout: None,
             last_wifi_read: None,
             trigger_down: [false; 2],
@@ -137,9 +177,23 @@ impl Lobby {
     }
 
     pub fn refresh_last_session(&mut self) {
-        self.panel_state.last_session =
-            alvr_client_core::last_session().map(|s| (s.width, s.height, s.hz));
-        self.panel_state.last_bandwidth_mbps = alvr_client_core::last_bandwidth_mbps();
+        self.panel_state.last_session = alvr_client_core::last_session();
+        self.panel_state.page = PanelPage::Home;
+        self.panel_state.hovered = None;
+        self.panel_state.pressed = None;
+        self.panel_state.headset_height_cm = None;
+        self.last_wifi_read = None;
+        self.last_height_readout = None;
+        self.input = PanelInput::default();
+        // Wait for a release if a trigger is still down when the game ends.
+        self.trigger_down = [true; 2];
+    }
+
+    pub fn save_height(&mut self) {
+        if self.offset_unsaved {
+            alvr_client_core::save_height_presets(self.panel_state.heights);
+            self.offset_unsaved = false;
+        }
     }
 
     pub fn update_hud_message(&mut self, message: &str) {
@@ -169,24 +223,6 @@ impl Lobby {
         }
     }
 
-    // Moves the height offset by one step or resets it; true if something changed
-    fn apply_button(&mut self, button: PanelButton) {
-        let new_offset = match button {
-            PanelButton::Minus => self.panel_state.offset_cm - 1,
-            PanelButton::Plus => self.panel_state.offset_cm + 1,
-            PanelButton::Reset => 0,
-        }
-        .clamp(
-            *HEIGHT_OFFSET_RANGE_CM.start(),
-            *HEIGHT_OFFSET_RANGE_CM.end(),
-        );
-
-        if new_offset != self.panel_state.offset_cm {
-            self.panel_state.offset_cm = new_offset;
-            self.offset_unsaved = true;
-        }
-    }
-
     // Pointing rays of the controllers (aim pose, trigger), each with the panel button it lands on.
     fn pointers(&mut self, vsync_time: Duration) -> Vec<Pointer> {
         let mut pointers = vec![];
@@ -200,15 +236,18 @@ impl Lobby {
                 &self.interaction_ctx.read().hands_interaction[hand_idx],
             );
             let trigger = self.trigger_pressed(hand_idx);
+            let just_pressed = trigger && !self.trigger_down[hand_idx];
             self.trigger_down[hand_idx] = trigger;
             if let Some(pose) = aim_pose {
                 let dir = pose.orientation * -Vec3::Z;
-                if let Some(hit) = panel_hit(pose.position, dir) {
+                if let Some(hit) = panel_hit(pose.position, dir, &self.panel_state) {
                     pointers.push(Pointer {
                         origin: pose.position,
                         hit_point: hit.point,
                         button: hit.button,
                         pressed: trigger,
+                        just_pressed,
+                        hand_idx,
                     });
                 }
             }
@@ -217,7 +256,7 @@ impl Lobby {
         pointers
     }
 
-    pub fn render(&mut self, vsync_time: Duration) -> ProjectionLayerBuilder {
+    pub fn render(&mut self, vsync_time: Duration) -> ProjectionLayerBuilder<'_> {
         let xr_vsync_time = xr::Time::from_nanos(vsync_time.as_nanos() as _);
 
         let (flags, maybe_views) = self
@@ -253,57 +292,33 @@ impl Lobby {
         };
         let pointers = self.pointers(vsync_time);
 
-        // The pointer that presses a button wins, then the first one on the panel
-        let chosen = pointers
-            .iter()
-            .find(|p| p.pressed && p.button.is_some())
-            .or_else(|| pointers.iter().find(|p| p.button.is_some()))
-            .or(pointers.first());
-
-        let pressed_button = chosen.and_then(|p| p.pressed.then_some(p.button).flatten());
         let now = Instant::now();
-        match pressed_button {
-            Some(button) if self.active_button != Some(button) => {
-                self.active_button = Some(button);
-                self.press_start = now;
-                self.last_repeat = now;
-                self.apply_button(button);
-            }
-            Some(button) => {
-                if button != PanelButton::Reset
-                    && now.duration_since(self.press_start) > REPEAT_DELAY
-                    && now.duration_since(self.last_repeat) > REPEAT_INTERVAL
-                {
-                    self.last_repeat = now;
-                    self.apply_button(button);
-                }
-            }
-            None => self.active_button = None,
+        let before = self.panel_state.heights;
+        self.input.update(&mut self.panel_state, &pointers, now);
+        self.offset_unsaved |= before != self.panel_state.heights;
+        // Coalesce held +/- into one write. Preset selections and Reset save immediately.
+        if self.input.repeat_at.is_none() {
+            self.save_height();
         }
 
-        // Saved when the button is let go, so the next game start reads it
-        if self.offset_unsaved && self.active_button.is_none() {
-            alvr_client_core::set_height_offset_cm(self.panel_state.offset_cm);
-            self.offset_unsaved = false;
-        }
-
-        if flags
-            .contains(xr::ViewStateFlags::POSITION_VALID | xr::ViewStateFlags::ORIENTATION_VALID)
+        if self.panel_state.page == PanelPage::Home
             && self
                 .last_height_readout
                 .is_none_or(|t| now.duration_since(t) > HEIGHT_READOUT_INTERVAL)
         {
             self.last_height_readout = Some(now);
-            self.panel_state.headset_height_cm = Some((head.position.y * 100.0).round() as i32);
+            self.panel_state.headset_height_cm = flags
+                .contains(
+                    xr::ViewStateFlags::POSITION_VALID | xr::ViewStateFlags::ORIENTATION_VALID,
+                )
+                .then(|| (head.position.y * 100.0).round() as i32);
         }
-        if self
-            .last_wifi_read
-            .is_none_or(|t| now.duration_since(t) > WIFI_INTERVAL)
+        if self.panel_state.page != PanelPage::Report
+            && self
+                .last_wifi_read
+                .is_none_or(|t| now.duration_since(t) > WIFI_INTERVAL)
         {
             self.last_wifi_read = Some(now);
-            // The stream's bandwidth is saved as its video thread ends, maybe after the stop event
-            self.panel_state.last_bandwidth_mbps = alvr_client_core::last_bandwidth_mbps();
-            self.panel_state.requested_mbps = alvr_client_core::last_requested_mbps();
             self.panel_state.wifi = alvr_system_info::wifi_link().map(|w| {
                 (
                     w.frequency_mhz as u32,
@@ -312,8 +327,6 @@ impl Lobby {
                 )
             });
         }
-        self.panel_state.hovered = chosen.and_then(|p| p.button);
-        self.panel_state.pressed = pressed_button;
 
         if self.panel_state != self.drawn_panel_state {
             self.renderer.update_panel(&self.panel_state);
@@ -399,5 +412,73 @@ impl Lobby {
             }),
             None,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use PanelButton::*;
+
+    fn pointer(hand_idx: usize, button: PanelButton, just_pressed: bool) -> Pointer {
+        Pointer {
+            origin: Vec3::ZERO,
+            hit_point: Vec3::ZERO,
+            button: Some(button),
+            pressed: true,
+            hand_idx,
+            just_pressed,
+        }
+    }
+
+    #[test]
+    fn one_pull_cannot_open_and_close_wifi() {
+        let mut panel = PanelState::default();
+        let mut input = PanelInput::default();
+        let now = Instant::now();
+        input.update(&mut panel, &[pointer(0, Wifi, true)], now);
+        assert_eq!(panel.page, PanelPage::Wifi);
+        assert!(panel.pressed.is_none());
+        input.update(&mut panel, &[pointer(0, Back, false)], now + REPEAT_DELAY);
+        assert_eq!(panel.page, PanelPage::Wifi);
+        input.update(&mut panel, &[], now + REPEAT_DELAY);
+        input.update(&mut panel, &[pointer(0, Back, true)], now + REPEAT_DELAY);
+        assert_eq!(panel.page, PanelPage::Home);
+    }
+
+    #[test]
+    fn repeat_requires_the_same_controller_and_target() {
+        let mut panel = PanelState::default();
+        let mut input = PanelInput::default();
+        let now = Instant::now();
+        input.update(&mut panel, &[pointer(1, Plus, true)], now);
+        assert_eq!(panel.heights.offset(), 1);
+        let due = now + REPEAT_DELAY;
+        input.update(
+            &mut panel,
+            &[pointer(1, Plus, false)],
+            due - Duration::from_millis(1),
+        );
+        assert_eq!(panel.heights.offset(), 1);
+        input.update(&mut panel, &[pointer(1, Plus, false)], due);
+        assert_eq!(panel.heights.offset(), 2);
+        input.update(
+            &mut panel,
+            &[pointer(1, Plus, false)],
+            due + REPEAT_INTERVAL,
+        );
+        assert_eq!(panel.heights.offset(), 3);
+        input.update(
+            &mut panel,
+            &[pointer(0, Plus, false)],
+            due + REPEAT_INTERVAL * 2,
+        );
+        assert!(input.repeat_at.is_none());
+        input.update(
+            &mut panel,
+            &[pointer(0, Reset, false)],
+            due + REPEAT_INTERVAL * 3,
+        );
+        assert_eq!(panel.heights.offset(), 3);
     }
 }

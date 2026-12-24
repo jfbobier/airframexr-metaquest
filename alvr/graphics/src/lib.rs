@@ -1,10 +1,12 @@
 mod lobby;
 mod panel;
+mod panel_state;
 mod staging;
 mod stream;
 
 pub use lobby::*;
 pub use panel::*;
+pub use panel_state::*;
 pub use stream::*;
 
 use alvr_common::{

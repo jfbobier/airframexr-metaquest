@@ -338,6 +338,7 @@ dependencies = [
  "glyph_brush_layout",
  "libc",
  "ndk-sys 0.6.0+11769913",
+ "serde",
  "wgpu",
 ]
 

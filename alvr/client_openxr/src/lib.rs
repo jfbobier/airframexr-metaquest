@@ -283,6 +283,7 @@ pub fn entry_point() {
                             session_running = true;
                         }
                         xr::SessionState::STOPPING => {
+                            lobby.save_height();
                             session_running = false;
 
                             passthrough_layer = None;
@@ -338,11 +339,7 @@ pub fn entry_point() {
                     }
                     ClientCoreEvent::StreamingStarted(config) => {
                         let config = ParsedStreamConfig::new(&config);
-                        alvr_client_core::set_last_session(alvr_client_core::LastSession {
-                            width: config.view_resolution.x,
-                            height: config.view_resolution.y,
-                            hz: config.refresh_rate_hint.round() as u32,
-                        });
+                        lobby.save_height();
 
                         let context = StreamContext::new(
                             Arc::clone(&core_context),

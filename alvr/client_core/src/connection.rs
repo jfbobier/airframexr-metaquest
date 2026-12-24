@@ -82,35 +82,6 @@ pub struct ConnectionContext {
     pub max_prediction: RwLock<Duration>,
 }
 
-/// Counts the video payload received by a stream; when dropped (the stream ended) it saves the
-/// average in Mbps for the welcome panel. Streams under 10 s are not saved: too short to mean much.
-struct BandwidthMeter {
-    start: std::time::Instant,
-    bytes: u64,
-}
-
-impl BandwidthMeter {
-    fn new() -> Self {
-        Self {
-            start: std::time::Instant::now(),
-            bytes: 0,
-        }
-    }
-
-    fn add(&mut self, len: usize) {
-        self.bytes += len as u64;
-    }
-}
-
-impl Drop for BandwidthMeter {
-    fn drop(&mut self) {
-        let secs = self.start.elapsed().as_secs_f64();
-        if secs >= 10.0 && self.bytes > 0 {
-            crate::set_last_bandwidth_mbps((self.bytes as f64 * 8.0 / secs / 1e6).round() as u32);
-        }
-    }
-}
-
 // The welcome panel (client_openxr lobby) splits this message at the first blank line: the lines
 // before it (client version, hostname, IP) are the panel's small print, the rest is the status.
 fn set_hud_message(event_queue: &Mutex<VecDeque<ClientCoreEvent>>, message: &str) {
@@ -265,12 +236,11 @@ fn connection_pipeline(
     let picture_kind_v1 =
         negotiated_config.airframexr_picture_kind == Some(alvr_packets::picture::VERSION);
 
-    // What the streamer asks for, to compare with what arrives (welcome panel)
-    crate::set_last_requested_mbps(match &settings.video.bitrate.mode {
+    let requested_mbps = match &settings.video.bitrate.mode {
         BitrateMode::ConstantMbps(mbps) => Some(*mbps as u32),
         // Adaptive: no fixed request
         BitrateMode::Adaptive { .. } => None,
-    });
+    };
 
     *ctx.velocities_multiplier.write() = settings.extra.velocities_multiplier;
     *ctx.max_prediction.write() = Duration::from_millis(settings.headset.max_prediction_ms);
@@ -357,7 +327,6 @@ fn connection_pipeline(
         let ctx = Arc::clone(&ctx);
         move || {
             let mut stream_corrupted = true;
-            let mut bandwidth = BandwidthMeter::new();
             while is_streaming(&ctx) {
                 let data = match video_receiver.recv(STREAMING_RECV_TIMEOUT) {
                     Ok(data) => data,
@@ -371,10 +340,9 @@ fn connection_pipeline(
                     // Treat malformed framing as a stream error, just like an invalid legacy bool.
                     return;
                 };
-                bandwidth.add(nal.len());
 
                 if let Some(stats) = &mut *ctx.statistics_manager.lock() {
-                    stats.report_video_packet_received(header.timestamp);
+                    stats.report_video_packet_received(header.timestamp, nal.len());
                 }
 
                 if header.is_idr {
@@ -552,6 +520,9 @@ fn connection_pipeline(
 
                 match maybe_packet {
                     Ok(ServerControlPacket::DecoderConfig(config)) => {
+                        if let Some(stats) = ctx.statistics_manager.lock().as_mut() {
+                            stats.set_codec(config.codec);
+                        }
                         event_queue
                             .lock()
                             .push_back(ClientCoreEvent::DecoderConfig {
@@ -624,6 +595,7 @@ fn connection_pipeline(
             debug_groups_config: settings.extra.logging.debug_groups,
         });
     }
+    let started = Instant::now();
     event_queue.lock().push_back(streaming_start_event);
 
     *connection_state_lock = ConnectionState::Streaming;
@@ -633,6 +605,7 @@ fn connection_pipeline(
     // Unlock CONNECTION_STATE and block thread
     wait_rwlock(&disconnect_notif, &mut connection_state_lock);
 
+    let elapsed = started.elapsed();
     *connection_state_lock = ConnectionState::Disconnecting;
 
     *ctx.control_sender.lock() = None;
@@ -640,12 +613,24 @@ fn connection_pipeline(
     *ctx.statistics_sender.lock() = None;
     *LOG_CHANNEL_SENDER.lock() = None;
 
+    // Let workers exit before doing any file I/O. Save the whole report together
+    // before notifying the lobby, without holding either the state or stats lock.
+    drop(connection_state_lock);
+    let report = ctx.statistics_manager.lock().as_ref()
+        .and_then(|stats| stats.stream_report(elapsed, requested_mbps));
+    if let Some(report) = report {
+        let session = crate::LastSession {
+            width: negotiated_config.view_resolution.x,
+            height: negotiated_config.view_resolution.y,
+            hz: negotiated_config.refresh_rate_hint.round() as u32,
+            report: Some(report),
+        };
+        Config::update(|c| c.last_session = Some(session));
+    }
+
     event_queue
         .lock()
         .push_back(ClientCoreEvent::StreamingStopped);
-
-    // Remove lock to allow threads to properly exit:
-    drop(connection_state_lock);
 
     dbg_connection!("connection_pipeline: Destroying streams");
 

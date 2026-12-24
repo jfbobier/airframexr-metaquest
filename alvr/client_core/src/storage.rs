@@ -1,4 +1,5 @@
-use alvr_common::{error, info};
+use alvr_common::{error, info, parking_lot::Mutex};
+use alvr_graphics::{HeightPresets, LastSession};
 use app_dirs2::{AppDataType, AppInfo};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -21,29 +22,11 @@ pub struct Config {
     pub hostname: String,
     pub protocol_id: String,
 
-    /// Floor height offset in centimetres, added to whatever height the headset reports (positive
-    /// raises the player in the game). 0 = the headset's reading as is.
-    #[serde(default)]
-    pub height_offset_cm: i32,
+    #[serde(flatten)]
+    pub heights: HeightPresets,
 
-    /// Per-eye resolution and refresh rate of the last stream, shown in the welcome panel.
     #[serde(default)]
     pub last_session: Option<LastSession>,
-
-    /// Average video bandwidth really received during the last stream (Mbps)
-    #[serde(default)]
-    pub last_bandwidth_mbps: Option<u32>,
-
-    /// Constant bitrate the streamer asked for in the last stream (Mbps); None = adaptive
-    #[serde(default)]
-    pub last_requested_mbps: Option<u32>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LastSession {
-    pub width: u32,
-    pub height: u32,
-    pub hz: u32,
 }
 
 impl Default for Config {
@@ -59,10 +42,8 @@ impl Default for Config {
                 rng.random_range(0..10),
             ),
             protocol_id: alvr_common::protocol_id(),
-            height_offset_cm: 0,
+            heights: HeightPresets::default(),
             last_session: None,
-            last_bandwidth_mbps: None,
-            last_requested_mbps: None,
         }
     }
 }
@@ -87,10 +68,59 @@ impl Config {
         config
     }
 
+    // A disconnect can finish while the lobby is saving a height. Serialize the whole
+    // read/modify/write and publish the completed file by rename for concurrent readers.
+    pub fn update(change: impl FnOnce(&mut Self)) {
+        static WRITER: Mutex<()> = Mutex::new(());
+        let _guard = WRITER.lock();
+        let mut config = Self::load();
+        change(&mut config);
+        config.store();
+    }
+
     pub fn store(&self) {
         let config_string = serde_json::to_string(self).unwrap();
-        if let Err(e) = fs::write(config_path(), config_string) {
+        let path = config_path();
+        let temp = path.with_extension("json.tmp");
+        if let Err(e) = fs::write(&temp, config_string).and_then(|_| fs::rename(&temp, path)) {
             error!("Error writing ALVR config: {e}")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_config_preserves_identity_height_and_size_but_not_stale_bitrate() {
+        let mut c: Config = serde_json::from_str(
+            r#"{
+            "hostname":"0073.client","protocol_id":"v20","height_offset_cm":-6,
+            "last_session":{"width":2912,"height":2560,"hz":90},
+            "last_requested_mbps":450,"last_bandwidth_mbps":245
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(c.heights.offset(), -6);
+        assert_eq!(c.last_session.unwrap().report, None);
+        c.heights.standing = true;
+        assert_eq!(c.heights.offset(), 0);
+        c.heights.set_offset(12);
+        let mut saved: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(saved.hostname, "0073.client");
+        assert_eq!(saved.protocol_id, "v20");
+        assert_eq!(saved.heights.offset(), 12);
+        saved.heights.standing = false;
+        assert_eq!(saved.heights.offset(), -6);
+        assert_eq!(saved.last_session.unwrap().width, 2912);
+    }
+
+    #[test]
+    fn pairing_only_config_defaults_to_zero() {
+        let c: Config =
+            serde_json::from_str(r#"{"hostname":"0073.client","protocol_id":"v20"}"#).unwrap();
+        assert_eq!(c.heights.offset(), 0);
+        assert!(c.last_session.is_none());
     }
 }

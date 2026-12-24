@@ -10,12 +10,12 @@
 **The Quest client built for [AirFrameXR](https://github.com/jfbobier/AirFrameXR): wireless PC VR for NVIDIA cards, tuned end to
 end for performance.** One stream format, one streamer, nothing else to configure around.
 
-**Version 1.5.1 · Vulkan renderer · Quest 3 tested.** Quest Pro and Quest 2 are intended targets but have not been run (see
+**Version 2.1.0 · Vulkan renderer.** Earlier builds were tested on Quest 3. The redesigned lobby still needs headset validation (see
 [What was tested](#what-was-tested)).
 
 <p align="center">
-  <img src="QUEST_UI_panel_preview.png" alt="The AirFrameXR welcome panel in the headset: brand, connection status, last session and the floor-height control" width="420"><br>
-  <sub>The welcome panel, as the code draws it (a PC render of the real rasteriser, not a headset screenshot).</sub>
+  <img src="QUEST_UI_panel_preview.png" alt="AirFrameXR lobby with connection status, Wi-Fi, height presets and last stream" width="420"><br>
+  <sub>The native panel rendered on a PC with sample data.</sub>
 </p>
 
 ## Why this client
@@ -48,16 +48,12 @@ claims above about how it works are not claims about how many milliseconds it sa
 
 ## The welcome panel
 
-Between streams the headset shows the AirFrameXR panel instead of the stock text HUD ([`QUEST_UI.md`](QUEST_UI.md)):
+The [Quest lobby](QUEST_UI.md) shows the pairing instructions and connects automatically from every page.
+Point with either controller and use the trigger to select a control.
 
-- The AirFrameXR mark and name (no version number: every client works with every streamer of the 1.x line).
-- The connection status, with the pairing step in AirFrameXR's words: *On the PC, click Find headset... and pick this headset*.
-- **Last session**: the per-eye resolution and refresh rate of the previous stream, e.g. `3648 × 3200 @ 90 Hz`, stored on the headset.
-- **Bandwidth received** (average of the last stream) and the **Wi-Fi** band, signal and link speed.
-- **Floor height** (a compact block): the headset's own height above the floor (live), an offset of -50 to +50 cm in 1 cm steps (**-**, **+**,
-  **Reset**, hold to repeat), and the height the game will see. The offset is saved on the headset and applied when the stream
-  starts, by lowering the stream's stage space.
-- The headset's hostname and IP. Point with a controller ray and the trigger. The panel disappears when the stream starts.
+- **Seated and Standing** each remember a height offset. Adjust by 1 cm within ±50 cm, hold to repeat, or reset just the selected preset. Changes apply at stream start.
+- **Wi-Fi** shows the current band and signal. Select it for frequency, link speed, headset name and local address.
+- **Last stream** shows the negotiated size per eye and refresh rate, for example `2× 2912 × 2560 @ 90 Hz`. Select it for duration, codec, requested and received bitrate, and headset decode and queue timings.
 
 ## What was tested
 
@@ -65,7 +61,7 @@ By the author, on **one Meta Quest 3**, with the AirFrameXR streamer on an RTX 5
 
 - Vulkan rendering of the stream at 90 Hz, HEVC Main10 (10-bit), BT.709 full range.
 - The RGB chroma key (green key colour).
-- The welcome panel.
+- The original welcome panel.
 - Controllers, in several different games.
 - The 1.0 build (pinch removed): runs well and the Vulkan rendering is reactive (the author's report, no measurements). 1.3.0 differs
   from 1.0 by the version number and the panel subtitle only. 1.5.0 changes the panel only (no version text, last session, smaller floor-height block); the panel layout was checked as a PC render, not yet on a headset.

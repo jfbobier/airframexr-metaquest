@@ -1,42 +1,58 @@
-# Quest welcome panel (AirFrameXR)
+# AirFrameXR on Quest · Welcome panel
 
-Replaces the plain text HUD of the ALVR lobby. **Builds; never run on a headset.** Nothing below was seen working on a Quest.
+![Native Quest panel showing a returning player with a seated offset](QUEST_UI_panel_preview.png)
 
-![The panel as the code draws it: hovering + with a +5 cm offset](QUEST_UI_panel_preview.png)
+This is a PC render of the native panel with sample data. The redesigned lobby still needs headset validation.
 
-The picture is the real rasteriser (`alvr/graphics/src/panel.rs`) run on a PC with sample text, not a screenshot from a headset. How it looks in the headset (size, readability, colours) is unchecked.
+## Using the lobby
 
-## What it shows
+The PC connects automatically from every page. Aim either controller at a control and pull the trigger. Opening a detail page keeps the connection status visible. When a stream ends, the lobby returns to the main page.
 
-- **Header:** the AirFrameXR mark and name, `Quest client · Vulkan` (no version text since 1.5.0).
-- **Last session:** per-eye resolution and refresh rate of the previous stream (`3648 × 3200 @ 90 Hz`, `none yet` before the first), saved in the client's `session.json` when a stream starts.
-- **Status:** the connection message (searching, connecting, stream starting, errors). The "Open ALVR ... click Trust" text is now "On the PC, click Find headset... and pick this headset", the AirFrameXR streamer's pairing step (`docs/INSTALL.md` of the AirFrameXR repo).
-- **Bandwidth received:** average video payload per second over the last stream (counted in the client's video receive thread, saved when the stream ends; streams under 10 s are ignored). With a constant bitrate the streamer's request (from the stream config) is shown too, `412 of 450 Mbps asked`: green when the stream carried at least 85 % of it, red below (network loss, or a picture too still to need it; the 85 % is a first guess, not measured). Adaptive bitrate: no request, white.
-- **Wi-Fi:** band, signal (dBm, word: excellent >= -50, good >= -60, fair >= -70, else weak; amber from fair) and link speed, read from Android's WifiManager every 2 s while the panel is shown. "not connected" when wired.
-- **Floor height**, the visionOS client's semantics: the headset's own height above the floor (live), a manual offset of -50..+50 cm in 1 cm steps (**-**, **+**, **Reset**; hold to repeat), and what the game will see (headset + offset).
-- **Small print:** hostname and IP of the headset.
+- **Seated and Standing** remember separate offsets and the last selection. A new install starts at zero for both. On upgrade, the existing offset becomes the selected Seated value and Standing starts at zero.
+- **− and +** adjust the selected preset by 1 cm, within ±50 cm. Hold for 450 ms to repeat every 70 ms. Reset clears only the selected preset. Looking down or changing posture never switches presets.
+- **Wi-Fi** shows the current band and signal. Select it for the frequency, link speed, headset name and local IP. The app reads Android’s existing Wi-Fi information every two seconds on the home and signal pages. There is no traffic test. A missing reading can also occur with a wired connection.
+- **Last stream** opens the most recent report saved on this headset. The row stays disabled until there is a session to show.
 
-There is no Enter button: Quest connects by itself, the panel is the lobby and goes away when the stream starts. Dropped on purpose: the chaperone setting (the Quest boundary is a system feature with no app API), performance stats (not worth anything on the render path), "auto-connect" (nothing on Quest corresponds to them).
+## Height in the game
 
-## Where the offset lives and is applied
+The lobby samples the tracked headset height up to four times per second. In-game height is an estimate because the lobby’s `LOCAL_FLOOR` and the stream’s `STAGE` floor can differ. The stream lowers its stage origin by the selected offset once at startup. Tracking, views and the submitted layer use that same space. Positive values raise the player in the game.
 
-- Stored on the headset in the client's `session.json` (`height_offset_cm`, missing = 0; `alvr_client_core::{height_offset_cm, set_height_offset_cm}`). The pairing data in that file is untouched. It is saved when the button is let go.
-- Applied when a stream starts (`client_openxr/src/stream.rs`, `StreamContext::new`): the OpenXR `STAGE` reference space of the stream is created with its origin lowered by the offset (`interaction::get_offset_reference_space`). Head, hands and controllers sent to the PC, the views, and the submitted layer are all located in that one space, so every pose the game sees is that much higher while the picture the wearer sees does not move and the reprojection stays consistent. The visionOS client reaches the same result by adding the shift to the poses it sends and taking it out again for display; the reference-space way needs no per-pose correction.
-- It is read once per stream: a change in the panel is for the next stream start (the panel is only shown between streams).
+Preset changes and resets save immediately. Held adjustments save on release, on session stop or before a stream starts, whichever comes first. The client retains the original `height_offset_cm` key for Seated. The `standing_offset_cm` and `standing` fields in `session.json` store the other offset and current selection.
 
-## Pointing
+## Reading the report
 
-- Controllers: the aim pose is the ray, the trigger is the click. Hands do not point: hand tracking is not used (pinch was removed in 1.0, all hand tracking in 1.3.10).
-- A ray is drawn from the controller to the panel (cyan, white while pressed). The panel is the old HUD's four quads, 3.5 m wide at 5 m, so a ray hits it wherever the wearer looks; hit testing uses the same geometry (`panel_hit`).
+| Field | Meaning |
+|---|---|
+| `2× 2912 × 2560 @ 90 Hz` | Two views, each 2912 × 2560 in this example. The client reads the exact per-eye dimensions directly from the negotiated configuration. Hz is the requested refresh rate. |
+| Duration and codec | Time from stream start to disconnect, and the latest decoder configuration received. |
+| Requested bitrate | The fixed target in Mbps, or Adaptive. |
+| Average received | Received compressed video payload divided by elapsed stream time. This is distinct from the Wi-Fi link speed. Sessions under 10 seconds omit the average. A lower average alone does not diagnose packet loss. |
+| Decode time · p95 | 95th percentile from receiving the video payload to the decoded image callback. |
+| Decoder queue · p95 | 95th percentile from that callback to the compositor picking the image. |
 
-## Not verified, check on the headset
+Timing samples require matching input, receive, decode and compositor timestamps. Frames without a match are excluded. Each percentile describes one headset stage. Neither measures end-to-end latency or physical display time.
 
-1. The panel is visible, upright, readable at 5 m, and not too bright or too dark; the mark is there.
-2. A controller ray appears and follows the aim; the trigger presses **-** / **+** / **Reset**; holding repeats; the value and "game" height change.
-4. The headset height reads about your real eye height (1.6 m standing); if it reads 0 or garbage the lobby's `LOCAL_FLOOR` space is not what was assumed.
-5. Set +10 cm, start a game: the game's floor/eye height is 10 cm higher than before, hands and head line up, nothing swims when moving the head. Then -10 and 0. The stream logs `Floor height offset: ... m` at its start.
-6. Quit and relaunch the app: the offset is still there.
-7. The connection messages appear in the status area and fit (longest: "Cannot connect to the streamer." + "Network error.").
-8. Quest 3, Pro, Quest 2 (not tried).
+The client counts samples as entries leave the existing statistics history. Two fixed histograms use 0.1 ms buckets and a final `100+ ms` bucket. The disconnect handler includes the remaining history and computes percentiles once. It saves one coherent record before the lobby refreshes. Starting a connection that delivers no video leaves the previous report intact. Older records retain their size and refresh rate only because separate legacy bitrate fields could describe another stream.
 
-Open risks: the `STAGE` space origin on some runtimes is at the floor of the guardian, so "height" differs from the lobby's `LOCAL_FLOOR` reading by the floor offset, if the two floors disagree (then the readout shows a number slightly different from the true headset height in the game; the offset itself is still applied correctly because it is relative). The aim pose of a controller held in multimodal mode may be reported while the hand is the real pointer (only a controller whose hand has no tracked skeleton points).
+## Reproducing the preview
+
+The Vulkan lobby keeps its four 3.5 m panels at 5 m. The CPU rasterizer uploads a texture only when panel state changes. The brand, illustration and icons come from `alvr/graphics/resources/quest_lobby.svg`. To regenerate the checked-in atlas after editing the SVG, run this from the repository root.
+
+```sh
+cd alvr/graphics/resources
+rsvg-convert quest_lobby.svg | ffmpeg -loglevel error -i pipe:0 -f rawvideo -pix_fmt rgba -y quest_lobby.rgba
+```
+
+Run the tests and capture the native sample from the repository root. The test also writes `.wifi`, `.report` and `.first` variants beside the raw home texture.
+
+```sh
+PANEL_PREVIEW=/tmp/quest.rgba cargo test --locked --lib -p alvr_client_openxr -p alvr_client_core -p alvr_graphics -p alvr_packets
+ffmpeg -f rawvideo -pixel_format rgba -video_size 1024x1024 -i /tmp/quest.rgba -frames:v 1 -y QUEST_UI_panel_preview.png
+```
+
+## Headset checks before release
+
+1. Check pairing, text contrast, controller aim and reach while seated and standing. Verify that one click opens Wi-Fi without activating Back.
+2. Change each preset, reset one and relaunch. Start a stream while holding +. Confirm the logged offset, head and controller alignment, and recentering.
+3. Check Wi-Fi values and unavailable readings. Confirm automatic connection from both detail pages.
+4. Follow a long stream with a short one, then try a failed connection. Confirm report values, stream timing and frame delivery against headset and streamer logs.
