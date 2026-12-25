@@ -1,6 +1,6 @@
 use super::{staging::StagingRenderer, GraphicsContext, MAX_PUSH_CONSTANTS_SIZE};
 use alvr_common::{
-    glam::{self, Mat4, UVec2, Vec3, Vec4},
+    glam::{Mat4, UVec2, Vec3, Vec4},
     ViewParams,
 };
 use alvr_session::{FoveatedEncodingConfig, PassthroughMode, UpscalingConfig};
@@ -438,80 +438,60 @@ pub fn foveated_encoding_shader_constants(
     expanded_view_resolution: UVec2,
     config: FoveatedEncodingConfig,
 ) -> (UVec2, HashMap<String, f64>) {
-    let view_resolution = expanded_view_resolution.as_vec2();
+    let mut constants = HashMap::from([("ENABLE_FFE".to_owned(), 1.)]);
 
-    let center_size = glam::vec2(config.center_size_x, config.center_size_y);
-    let center_shift = glam::vec2(config.center_shift_x, config.center_shift_y);
-    let edge_ratio = glam::vec2(config.edge_ratio_x, config.edge_ratio_y);
+    // Match warpAxis in the streamer's FFR.cpp. Rounding the intermediate
+    // center or scale at a different step can change the packed size by 32.
+    let mut axis = |name: &str, pixels: u32, size: f32, shift: f32, ratio: f32| {
+        let n = pixels as f32;
+        let r = f64::from(ratio);
+        let step = 2. * r;
+        let edge = n - size * n;
+        let center = (1. - (edge as f64 / step).ceil() * step / n as f64) as f32;
+        let aligned = n - center * n;
+        let shift = if aligned > 0. {
+            (((shift * aligned) as f64 / step).ceil() * step / aligned as f64) as f32
+        } else {
+            0.
+        };
+        let center = f64::from(center);
+        let scale = center + (1. - center) / r;
+        let length = scale as f32 * n;
+        let packed = (length / 32.).ceil() * 32.;
 
-    let edge_size = view_resolution - center_size * view_resolution;
-    let center_size_aligned =
-        1. - (edge_size / (edge_ratio * 2.)).ceil() * (edge_ratio * 2.) / view_resolution;
+        // Bake padding and both edge curvatures into the inverse once per stream.
+        let lo = 0.5 * (1. - center) * (1. + shift as f64);
+        let hi = lo + center;
+        let curve = 4. * r * (r - 1.);
+        for (key, value) in [
+            ("EDGE_RATIO", r),
+            ("LO_BOUND", lo),
+            ("HI_BOUND", hi),
+            ("OFFSET", lo * (1. - 1. / r)),
+            ("SCALE", (length / packed) as f64 / scale),
+            ("LEFT_CURVE", curve / lo.max(1e-7)),
+            ("RIGHT_CURVE", curve / (1. - hi).max(1e-7)),
+        ] {
+            constants.insert(format!("{key}_{name}"), value);
+        }
+        packed as u32
+    };
 
-    let edge_size_aligned = view_resolution - center_size_aligned * view_resolution;
-    let center_shift_aligned = (center_shift * edge_size_aligned / (edge_ratio * 2.)).ceil()
-        * (edge_ratio * 2.)
-        / edge_size_aligned;
-
-    let foveation_scale = center_size_aligned + (1. - center_size_aligned) / edge_ratio;
-
-    let optimized_view_resolution = foveation_scale * view_resolution;
-
-    let optimized_view_resolution_aligned =
-        optimized_view_resolution.map(|v| (v / 32.).ceil() * 32.);
-
-    let view_ratio_aligned = optimized_view_resolution / optimized_view_resolution_aligned;
-
-    let c0 = (1. - center_size_aligned) * 0.5;
-    let c1 = (edge_ratio - 1.) * c0 * (center_shift_aligned + 1.) / edge_ratio;
-    let c2 = (edge_ratio - 1.) * center_size_aligned + 1.;
-
-    let lo_bound = c0 * (center_shift_aligned + 1.);
-    let hi_bound = c0 * (center_shift_aligned - 1.) + 1.;
-    let lo_bound_c = c0 * (center_shift_aligned + 1.) / c2;
-    let hi_bound_c = c0 * (center_shift_aligned - 1.) / c2 + 1.;
-
-    let a_left = c2 * (1. - edge_ratio) / (edge_ratio * lo_bound_c);
-    let b_left = (c1 + c2 * lo_bound_c) / lo_bound_c;
-
-    let a_right = c2 * (edge_ratio - 1.) / (edge_ratio * (1. - hi_bound_c));
-    let b_right = (c2 - edge_ratio * c1 - 2. * edge_ratio * c2
-        + c2 * edge_ratio * (1. - hi_bound_c)
-        + edge_ratio)
-        / (edge_ratio * (1. - hi_bound_c));
-    let c_right = (c2 * edge_ratio - c2) * (c1 - hi_bound_c + c2 * hi_bound_c)
-        / (edge_ratio * (1. - hi_bound_c) * (1. - hi_bound_c));
-
-    let constants = [
-        ("ENABLE_FFE", 1.),
-        ("VIEW_WIDTH_RATIO", view_ratio_aligned.x),
-        ("VIEW_HEIGHT_RATIO", view_ratio_aligned.y),
-        ("EDGE_X_RATIO", edge_ratio.x),
-        ("EDGE_Y_RATIO", edge_ratio.y),
-        ("C1_X", c1.x),
-        ("C1_Y", c1.y),
-        ("C2_X", c2.x),
-        ("C2_Y", c2.y),
-        ("LO_BOUND_X", lo_bound.x),
-        ("LO_BOUND_Y", lo_bound.y),
-        ("HI_BOUND_X", hi_bound.x),
-        ("HI_BOUND_Y", hi_bound.y),
-        ("A_LEFT_X", a_left.x),
-        ("A_LEFT_Y", a_left.y),
-        ("B_LEFT_X", b_left.x),
-        ("B_LEFT_Y", b_left.y),
-        ("A_RIGHT_X", a_right.x),
-        ("A_RIGHT_Y", a_right.y),
-        ("B_RIGHT_X", b_right.x),
-        ("B_RIGHT_Y", b_right.y),
-        ("C_RIGHT_X", c_right.x),
-        ("C_RIGHT_Y", c_right.y),
-    ]
-    .iter()
-    .map(|(k, v)| ((*k).to_string(), *v as f64))
-    .collect();
-
-    (optimized_view_resolution_aligned.as_uvec2(), constants)
+    let width = axis(
+        "X",
+        expanded_view_resolution.x,
+        config.center_size_x,
+        config.center_shift_x,
+        config.edge_ratio_x,
+    );
+    let height = axis(
+        "Y",
+        expanded_view_resolution.y,
+        config.center_size_y,
+        config.center_shift_y,
+        config.edge_ratio_y,
+    );
+    (UVec2::new(width, height), constants)
 }
 
 pub fn compute_target_view_resolution(
@@ -523,4 +503,47 @@ pub fn compute_target_view_resolution(
         target_resolution *= upscaling.upscale_factor;
     }
     target_resolution.as_uvec2()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_size_matches_streamer_at_rounding_boundaries() {
+        // Float-only alignment used to produce 992 × 1440 for this pair.
+        let config = FoveatedEncodingConfig {
+            force_enable: false,
+            center_size_x: 0.8,
+            center_size_y: 0.4,
+            center_shift_x: 0.4,
+            center_shift_y: 0.1,
+            edge_ratio_x: 8.,
+            edge_ratio_y: 5.,
+        };
+        let (size, params) = foveated_encoding_shader_constants(UVec2::new(1216, 2720), config);
+        assert_eq!(size, UVec2::new(1024, 1408));
+        assert!(params.values().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn unit_ratio_and_full_center_are_identity_axes() {
+        let config = FoveatedEncodingConfig {
+            force_enable: false,
+            center_size_x: 0.8,
+            center_size_y: 1.,
+            center_shift_x: 0.4,
+            center_shift_y: 0.1,
+            edge_ratio_x: 1.,
+            edge_ratio_y: 8.,
+        };
+        let input = UVec2::new(2048, 2208);
+        let (size, params) = foveated_encoding_shader_constants(input, config);
+        assert_eq!(size, input);
+        assert!(params.values().all(|v| v.is_finite()));
+        assert_eq!((params["OFFSET_X"], params["OFFSET_Y"]), (0., 0.));
+        assert_eq!((params["SCALE_X"], params["SCALE_Y"]), (1., 1.));
+        assert_eq!((params["LEFT_CURVE_X"], params["RIGHT_CURVE_X"]), (0., 0.));
+        assert_eq!((params["LO_BOUND_Y"], params["HI_BOUND_Y"]), (0., 1.));
+    }
 }

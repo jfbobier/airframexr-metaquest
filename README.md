@@ -10,8 +10,9 @@
 **The Quest client built for [AirFrameXR](https://github.com/jfbobier/AirFrameXR): wireless PC VR for NVIDIA cards, tuned end to
 end for performance.** One stream format, one streamer, nothing else to configure around.
 
-**Version 2.1.0 · Vulkan renderer.** Earlier builds were tested on Quest 3. The redesigned lobby still needs headset validation (see
-[What was tested](#what-was-tested)).
+**Version 2.1.1 · Vulkan renderer.** For streams with reduced peripheral resolution, the client now matches the streamer's
+rounding and uses a more accurate inverse warp near the edges. Full-frame QP-map streams bypass the warp as before.
+See [What was tested](#what-was-tested).
 
 <p align="center">
   <img src="QUEST_UI_panel_preview.png" alt="AirFrameXR lobby with connection status, Wi-Fi, height presets and last stream" width="420"><br>
@@ -57,7 +58,10 @@ Point with either controller and use the trigger to select a control.
 
 ## What was tested
 
-By the author, on **one Meta Quest 3**, with the AirFrameXR streamer on an RTX 5090 PC:
+The 2.1.1 warp passed numerical checks against the streamer's C++ geometry and SPIR-V validation with upscaling on and off.
+The warp changes and the 2.1.0 lobby still need headset testing.
+
+Earlier builds were tested by the author on **one Meta Quest 3**, with the AirFrameXR streamer on an RTX 5090 PC:
 
 - Vulkan rendering of the stream at 90 Hz, HEVC Main10 (10-bit), BT.709 full range.
 - The RGB chroma key (green key colour).
@@ -72,13 +76,13 @@ absence of warnings is not proof that the raw Vulkan code is correct); any field
 
 ## Install (sideload)
 
-Download the [signed Quest 2.1.0 APK](https://github.com/jfbobier/airframexr-metaquest/releases/tag/quest-v2.1.0) and its SHA-256 checksum. The package is `airframexr.client`, so it can coexist with the stock ALVR app.
+Download the [signed Quest 2.1.1 APK](https://github.com/jfbobier/airframexr-metaquest/releases/tag/quest-v2.1.1) and its SHA-256 checksum. The package is `airframexr.client`, so it can coexist with the stock ALVR app.
 
-- **New install or GitHub 1.5.1.** The 1.5.1 and 2.1.0 APKs share the AirFrameXR signing certificate. Use the command below to install or update in place.
+- **New install or update from GitHub 1.5.1 or 2.1.0.** These builds share the AirFrameXR signing certificate with 2.1.1. Use the command below to install or update in place.
 - **GitHub 1.5.0 or a debug build.** These use a different certificate. [Android requires a fresh install](https://developer.android.com/google/play/app-updates) when the signatures differ. Record your height offset first. Uninstalling clears local settings and pairing.
 
 ```sh
-adb install -r airframexr-quest-2.1.0.apk
+adb install -r airframexr-quest-2.1.1.apk
 ```
 
 For first pairing, launch AirFrameXR on the headset, then click **Find headset** in the AirFrameXR streamer on the PC and choose the headset ID shown in the lobby.
@@ -97,7 +101,7 @@ cargo xtask build-client --release            # build/alvr_client_android/alvr_c
 ```
 
 The SPIR-V of the staging shaders is committed; `alvr/graphics/resources/compile_staging_shaders.sh` regenerates it with the NDK's
-`glslc`. The app version (2.1.0, which cargo-apk turns into the Android `versionName`) is the `alvr_client_openxr` crate's version in
+`glslc`. The app version (2.1.1, which cargo-apk turns into the Android `versionName`) is the `alvr_client_openxr` crate's version in
 `alvr/client_openxr/Cargo.toml`. The ALVR protocol version the streamer checks is `alvr_common`'s, still 20.14.1.
 
 ## Credits

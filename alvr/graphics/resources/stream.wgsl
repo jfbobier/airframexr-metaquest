@@ -14,31 +14,20 @@ override UPSCALE_EDGE_SHARPNESS: f32 = 2.0;
 
 override ENABLE_FFE: bool = false;
 
-override VIEW_WIDTH_RATIO: f32 = 0.0;
-override VIEW_HEIGHT_RATIO: f32 = 0.0;
-override EDGE_X_RATIO: f32 = 0.0;
-override EDGE_Y_RATIO: f32 = 0.0;
-
-override C1_X: f32 = 0.0;
-override C1_Y: f32 = 0.0;
-override C2_X: f32 = 0.0;
-override C2_Y: f32 = 0.0;
+override EDGE_RATIO_X: f32 = 1.0;
+override EDGE_RATIO_Y: f32 = 1.0;
 override LO_BOUND_X: f32 = 0.0;
 override LO_BOUND_Y: f32 = 0.0;
-override HI_BOUND_X: f32 = 0.0;
-override HI_BOUND_Y: f32 = 0.0;
-
-override A_LEFT_X: f32 = 0.0;
-override A_LEFT_Y: f32 = 0.0;
-override B_LEFT_X: f32 = 0.0;
-override B_LEFT_Y: f32 = 0.0;
-
-override A_RIGHT_X: f32 = 0.0;
-override A_RIGHT_Y: f32 = 0.0;
-override B_RIGHT_X: f32 = 0.0;
-override B_RIGHT_Y: f32 = 0.0;
-override C_RIGHT_X: f32 = 0.0;
-override C_RIGHT_Y: f32 = 0.0;
+override HI_BOUND_X: f32 = 1.0;
+override HI_BOUND_Y: f32 = 1.0;
+override OFFSET_X: f32 = 0.0;
+override OFFSET_Y: f32 = 0.0;
+override SCALE_X: f32 = 1.0;
+override SCALE_Y: f32 = 1.0;
+override LEFT_CURVE_X: f32 = 0.0;
+override LEFT_CURVE_Y: f32 = 0.0;
+override RIGHT_CURVE_X: f32 = 0.0;
+override RIGHT_CURVE_Y: f32 = 0.0;
 
 struct PushConstant {
     reprojection_transform: mat4x4f,
@@ -76,50 +65,24 @@ fn fragment_main(@location(0) uv: vec2f) -> @location(0) vec4f {
     // tell upscaler to target a lower resolution for the edges
     var upscale_source_resolution = 1.0;
     if ENABLE_FFE {
-        let view_size_ratio = vec2f(VIEW_WIDTH_RATIO, VIEW_HEIGHT_RATIO);
-        let edge_ratio = vec2f(EDGE_X_RATIO, EDGE_Y_RATIO);
-
-        let c1 = vec2f(C1_X, C1_Y);
-        let c2 = vec2f(C2_X, C2_Y);
-        let lo_bound = vec2f(LO_BOUND_X, LO_BOUND_Y);
-        let hi_bound = vec2f(HI_BOUND_X, HI_BOUND_Y);
-
-        let a_left = vec2f(A_LEFT_X, A_LEFT_Y);
-        let b_left = vec2f(B_LEFT_X, B_LEFT_Y);
-
-        let a_right = vec2f(A_RIGHT_X, A_RIGHT_Y);
-        let b_right = vec2f(B_RIGHT_X, B_RIGHT_Y);
-        let c_right = vec2f(C_RIGHT_X, C_RIGHT_Y);
-
         if pc.view_idx == 1 {
             corrected_uv.x = 1.0 - corrected_uv.x;
         }
 
-        let center = (corrected_uv - c1) * edge_ratio / c2;
-        let left_edge = (-b_left + sqrt(b_left * b_left + 4.0 * a_left * corrected_uv)) / (2.0 * a_left);
-        let right_edge = (-b_right + sqrt(b_right * b_right - 4.0 * (c_right - a_right * corrected_uv))) / (2.0 * a_right);
+        let lo = vec2f(LO_BOUND_X, LO_BOUND_Y);
+        let hi = vec2f(HI_BOUND_X, HI_BOUND_Y);
+        let mid = clamp(corrected_uv, lo, hi);
+        let d = corrected_uv - mid;
+        // Rationalized quadratic root. The correction vanishes at both
+        // joins and becomes linear when an axis has a unit edge ratio.
+        let left = vec2f(LEFT_CURVE_X, LEFT_CURVE_Y);
+        let right = vec2f(RIGHT_CURVE_X, RIGHT_CURVE_Y);
+        let curve = select(right, left, corrected_uv < lo);
+        let z = 2.0 * d / (1.0 + sqrt(1.0 + curve * abs(d)));
+        corrected_uv = (mid + z - vec2f(OFFSET_X, OFFSET_Y)) * vec2f(SCALE_X, SCALE_Y);
 
-        if corrected_uv.x < lo_bound.x {
-            corrected_uv.x = left_edge.x;
-            upscale_source_resolution = upscale_source_resolution * edge_ratio.x;
-        } else if corrected_uv.x > hi_bound.x {
-            corrected_uv.x = right_edge.x;
-            upscale_source_resolution = upscale_source_resolution * edge_ratio.x;
-        } else {
-            corrected_uv.x = center.x;
-        }
-
-        if corrected_uv.y < lo_bound.y {
-            corrected_uv.y = left_edge.y;
-            upscale_source_resolution = upscale_source_resolution * edge_ratio.y;
-        } else if corrected_uv.y > hi_bound.y {
-            corrected_uv.y = right_edge.y;
-            upscale_source_resolution = upscale_source_resolution * edge_ratio.y;
-        } else {
-            corrected_uv.y = center.y;
-        }
-
-        corrected_uv = corrected_uv * view_size_ratio;
+        if d.x != 0.0 { upscale_source_resolution *= EDGE_RATIO_X; }
+        if d.y != 0.0 { upscale_source_resolution *= EDGE_RATIO_Y; }
 
         if pc.view_idx == 1 {
             corrected_uv.x = 1.0 - corrected_uv.x;

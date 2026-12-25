@@ -1,6 +1,16 @@
-# AirFrameXR Quest 2.1.0
+# AirFrameXR Quest 2.1.1
 
-The OpenXR package version is 2.1.0. The shared ALVR protocol version remains 20.14.1.
+The OpenXR package version is 2.1.1. The shared ALVR protocol version remains 20.14.1.
+
+## Foveated encoding in 2.1.1
+
+The staging textures now follow the same float and double rounding steps as the streamer's `FFR.cpp`. For example, a 1216-pixel axis with a 0.8 center and an edge ratio of 8 needs 1024 packed pixels. The previous client allocated 992.
+
+The Vulkan fragment shader solves the quadratic relative to the nearest edge of the uncompressed region. It uses one vector square root and stays finite when an axis has a unit edge ratio or the center fills the view. The stream setup supplies the offsets, scales and curvatures. The wire format, upscaler and full-frame path are unchanged.
+
+Run `cargo test -p alvr_graphics --lib stream::tests` to check the rounding boundaries and identity axes. On Quest, check both eyes with warp enabled and disabled, including the edges during head turns, with upscaling on and off.
+
+## Picture selection in 2.1
 
 The Android client offers `airframexr_picture_kind: 1` in the capability JSON. Only an exact v1 confirmation enables the extended flags. The video header stays 13 bytes. Bit zero is the original IDR value. Bits one and two carry unknown (0), real endpoint (1), generated (2) or resend (3). An old server keeps sending 0 or 1. No request or extra packet occurs on a display tick.
 
