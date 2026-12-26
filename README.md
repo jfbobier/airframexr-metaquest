@@ -14,7 +14,7 @@ end for performance.** One stream format, one streamer, nothing else to configur
 its OpenXR image. Missing frames reuse the last stereo pair. For streams with reduced peripheral resolution, the client now matches the streamer's
 rounding and uses a more accurate inverse warp near the edges. Full-frame QP-map streams bypass the warp as before.
 The display thread now wakes when a decoded frame arrives. Tracking reuses one packet per poll.
-See [What was tested](#what-was-tested).
+See the [Quest architecture guide](docs/ARCHITECTURE.md) and [test coverage](#what-was-tested).
 
 To collect [Quest timings](AIRFRAMEXR_2_1.md#headset-telemetry), check **HMD** in the streamer footer and reconnect.
 Leave **PC** off for headset diagnostics alone. With the updated streamer, the game log's ten-second
