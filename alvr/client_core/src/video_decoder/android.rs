@@ -113,7 +113,13 @@ pub struct VideoDecoderSource {
 unsafe impl Send for VideoDecoderSource {}
 
 impl VideoDecoderSource {
-    // The application MUST finish using the returned buffer before calling this function again
+    pub fn take_frame_owner(&mut self) -> impl Send + 'static {
+        self.image_queue
+            .take_borrowed()
+            .expect("a successful dequeue")
+    }
+
+    // Finish using the buffer or take ownership before the next dequeue.
     pub fn dequeue_frame(
         &mut self,
         deadline: Option<Instant>,
@@ -350,6 +356,9 @@ pub fn video_decoder_split(
     // One borrowed image and one incoming acquisition must always fit.
     let limit =
         ((2. * config.max_buffering_frames).ceil() as usize).clamp(1, MAX_BUFFERING_FRAMES - 2);
+    // Keep the existing queue limit. ImageReader also counts images owned
+    // by the GPU, the extra pending slot and the incoming listener image.
+    let max_acquired = MAX_BUFFERING_FRAMES.max(limit + 2 + alvr_graphics::MAX_FRAMES_IN_FLIGHT);
     let image_queue = Arc::new(ImageQueue::new(limit));
 
     let dequeue_thread = thread::spawn({
@@ -363,7 +372,7 @@ pub fn video_decoder_split(
                 1,
                 ImageFormat::PRIVATE,
                 HardwareBufferUsage::GPU_SAMPLED_IMAGE,
-                MAX_BUFFERING_FRAMES as i32,
+                max_acquired as i32,
             ) {
                 Ok(reader) => reader,
                 Err(e) => {

@@ -15,7 +15,7 @@ use alvr_common::{
     Pose, RelaxedAtomic, ViewParams, HAND_LEFT_ID, HAND_RIGHT_ID, HEAD_ID,
 };
 use alvr_graphics::{
-    compute_target_view_resolution, GraphicsContext, StreamRenderer, StreamViewParams,
+    compute_target_view_resolution, GraphicsContext, StreamDraw, StreamRenderer, StreamViewParams,
 };
 use alvr_packets::{RealTimeConfig, StreamConfig, Tracking};
 use alvr_session::{
@@ -24,7 +24,6 @@ use alvr_session::{
 };
 use openxr as xr;
 use std::{
-    ptr,
     rc::Rc,
     sync::Arc,
     thread::{self, JoinHandle},
@@ -104,14 +103,17 @@ pub struct StreamContext {
     // The user's floor height offset (welcome panel), read when the stream starts and kept for its
     // whole duration: the stage space is lowered by it, see `interaction::get_offset_reference_space`
     height_offset_m: f32,
+    // Rust drops fields in declaration order. Drain the GPU and destroy
+    // Vulkan views before OpenXR destroys the swapchain images.
+    renderer: StreamRenderer,
     swapchains: [xr::Swapchain<xr::Vulkan>; 2],
     last_good_view_params: [ViewParams; 2],
+    last_passthrough: Option<PassthroughMode>,
     ticks: DisplayTicks,
     input_thread: Option<JoinHandle<()>>,
     input_thread_running: Arc<RelaxedAtomic>,
     config: ParsedStreamConfig,
     target_view_resolution: UVec2,
-    renderer: StreamRenderer,
     decoder: Option<(VideoDecoderConfig, VideoDecoderSource)>,
 }
 
@@ -243,6 +245,7 @@ impl StreamContext {
             height_offset_m,
             swapchains,
             last_good_view_params: [ViewParams::default(); 2],
+            last_passthrough: None,
             ticks: DisplayTicks::new(config.headset_telemetry),
             input_thread: None,
             input_thread_running,
@@ -333,6 +336,7 @@ impl StreamContext {
         };
 
         if let Some(config) = maybe_config {
+            self.renderer.wait_for_gpu();
             let (mut sink, source) = video_decoder::create_decoder(config.clone(), {
                 let ctx = Arc::clone(&self.core_context);
                 move |maybe_timestamp: Result<Duration>| match maybe_timestamp {
@@ -360,6 +364,7 @@ impl StreamContext {
         frame_interval: Duration,
         vsync_time: Duration,
     ) -> (ProjectionLayerBuilder<'_>, Duration) {
+        self.renderer.poll();
         let (frame_result, drops, wait) = if let Some((_, source)) = &mut self.decoder {
             let start = Instant::now();
             let remaining = crate::xr_runtime_now(self.xr_session.instance())
@@ -371,64 +376,65 @@ impl StreamContext {
             } else {
                 Duration::ZERO
             };
+            let frame = frame.map(|(time, buffer)| (time, buffer, source.take_frame_owner()));
             (frame, drops, wait)
         } else {
             (None, Default::default(), Duration::ZERO)
         };
 
-        let (timestamp, view_params, buffer_ptr) =
-            if let Some((timestamp, buffer_ptr)) = frame_result {
-                let view_params = self.core_context.report_compositor_start(timestamp);
-
-                self.last_good_view_params = view_params;
-
-                (timestamp, view_params, buffer_ptr)
-            } else {
-                (vsync_time, self.last_good_view_params, ptr::null_mut())
-            };
-
-        let left_swapchain_idx = self.swapchains[0].acquire_image().unwrap();
-        let right_swapchain_idx = self.swapchains[1].acquire_image().unwrap();
-
-        self.swapchains[0]
-            .wait_image(xr::Duration::INFINITE)
-            .unwrap();
-        self.swapchains[1]
-            .wait_image(xr::Duration::INFINITE)
-            .unwrap();
-
-        // The poses and FoVs we received from the PC runtime, which may differ and/or include
-        // altered FoVs based on settings and view conversions done for canting.
-        let input_view_params = view_params;
-        let output_view_params = input_view_params;
-        // Avoid passing invalid timestamp to runtime.
-        // `timestamp` is generally a current vsync time, but may be repeated if frames are
-        // dropped. Some runtimes dislike it if the timestamp is repeated for too long, so after
-        // one second we begin presenting a lagged vsync time instead.
-        let openxr_display_time =
-            Duration::max(timestamp, vsync_time.saturating_sub(Duration::from_secs(1)));
-
-        let fresh = unsafe {
-            self.renderer.render(
-                buffer_ptr,
-                [
-                    StreamViewParams {
-                        swapchain_index: left_swapchain_idx,
-                        input_view_params: input_view_params[0],
-                        output_view_params: output_view_params[0],
-                    },
-                    StreamViewParams {
-                        swapchain_index: right_swapchain_idx,
-                        input_view_params: input_view_params[1],
-                        output_view_params: output_view_params[1],
-                    },
-                ],
-                self.config.passthrough.as_ref(),
+        let (timestamp, view_params, source) = if let Some((time, buffer, owner)) = frame_result {
+            (
+                time,
+                self.core_context.report_compositor_start(time),
+                Some((buffer, owner)),
             )
+        } else {
+            (vsync_time, self.last_good_view_params, None)
         };
 
-        self.swapchains[0].release_image().unwrap();
-        self.swapchains[1].release_image().unwrap();
+        let had_buffer = source.is_some();
+        let swapchains = &mut self.swapchains;
+        let draw = unsafe {
+            self.renderer.render(
+                source,
+                view_params.map(|params| StreamViewParams {
+                    input_view_params: params,
+                    output_view_params: params,
+                }),
+                self.config.passthrough.as_ref(),
+                || {
+                    let indices = swapchains.each_mut().map(|s| s.acquire_image().unwrap());
+                    for swapchain in swapchains.iter_mut() {
+                        swapchain.wait_image(xr::Duration::INFINITE).unwrap();
+                    }
+                    indices
+                },
+            )
+        };
+        if draw != StreamDraw::Repeat {
+            for swapchain in swapchains {
+                swapchain.release_image().unwrap();
+            }
+        }
+        // Reuse both last released images together with their original poses
+        // and alpha convention. No swapchain cycling on decoder misses.
+        let fresh = if let StreamDraw::Fresh { in_flight, waited } = draw {
+            self.last_good_view_params = view_params;
+            self.last_passthrough.clone_from(&self.config.passthrough);
+            self.ticks.record_direct(in_flight, waited);
+            true
+        } else {
+            if had_buffer {
+                self.ticks.record_import_failure();
+            }
+            false
+        };
+        let output_view_params = self.last_good_view_params;
+        let openxr_display_time = if fresh {
+            timestamp.max(vsync_time.saturating_sub(Duration::from_secs(1)))
+        } else {
+            vsync_time
+        };
 
         let mut late = None;
         let mut timings = None;
@@ -481,8 +487,7 @@ impl StreamContext {
                             .image_rect(rect),
                     ),
             ],
-            self.config
-                .passthrough
+            self.last_passthrough
                 .clone()
                 .map(|mode| ProjectionLayerAlphaConfig {
                     premultiplied: matches!(

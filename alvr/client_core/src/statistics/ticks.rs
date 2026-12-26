@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 
 struct Detail {
     wait_us: u64,
+    import_errors: u32,
+    peak_in_flight: u32,
+    gpu_waits: u32,
     timed: u32,
     late: u32,
     decode: TimingBins,
@@ -19,6 +22,9 @@ impl Detail {
     fn new() -> Self {
         Self {
             wait_us: 0,
+            import_errors: 0,
+            peak_in_flight: 0,
+            gpu_waits: 0,
             timed: 0,
             late: 0,
             decode: TimingBins::new(),
@@ -49,6 +55,19 @@ impl DisplayTicks {
 
     pub fn enabled(&self) -> bool {
         self.detail.is_some()
+    }
+
+    pub fn record_direct(&mut self, in_flight: u32, waited: bool) {
+        if let Some(d) = self.detail.as_mut() {
+            d.peak_in_flight = d.peak_in_flight.max(in_flight);
+            d.gpu_waits += u32::from(waited);
+        }
+    }
+
+    pub fn record_import_failure(&mut self) {
+        if let Some(d) = self.detail.as_mut() {
+            d.import_errors += 1;
+        }
     }
 
     pub fn record(
@@ -93,6 +112,8 @@ impl DisplayTicks {
         });
         if let Some(d) = self.detail.as_deref_mut() {
             report["perf"] = json!({
+                "direct": self.fresh, "import_errors": d.import_errors,
+                "in_flight": d.peak_in_flight, "gpu_waits": d.gpu_waits,
                 "wait_us": d.wait_us / u64::from(self.ticks),
                 "samples": d.decode.total,
                 "decode95_us": d.decode.p95().map(|n| 100 * n),
@@ -126,6 +147,7 @@ mod tests {
                 rendering: Duration::from_micros(1210),
                 ..Default::default()
             };
+            w.record_direct(2, true);
             w.record(
                 true,
                 QueueDrops {
@@ -137,6 +159,7 @@ mod tests {
                 Some(true),
                 Some(&frame),
             );
+            w.record_import_failure();
             w.record(
                 false,
                 QueueDrops::default(),
@@ -153,7 +176,7 @@ mod tests {
             if enabled {
                 assert_eq!(
                     v["perf"],
-                    json!({"wait_us":1000, "samples":1, "decode95_us":3800,
+                    json!({"direct":1, "import_errors":1, "in_flight":2, "gpu_waits":1, "wait_us":1000, "samples":1, "decode95_us":3800,
                     "queue95_us":900, "submit95_us":1200, "late":1, "timed":1, "trims":1, "overflow":2})
                 );
             } else {
@@ -165,7 +188,9 @@ mod tests {
             assert_eq!(empty["fresh"], 0);
             if enabled {
                 assert_eq!(empty["perf"]["samples"], 0);
-                assert_eq!(empty["perf"]["late"], 0);
+                for field in ["late", "direct", "import_errors", "in_flight", "gpu_waits"] {
+                    assert_eq!(empty["perf"][field], 0);
+                }
                 assert!(empty["perf"]["decode95_us"].is_null());
             }
         }

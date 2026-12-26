@@ -75,6 +75,11 @@ impl<T> ImageQueue<T> {
         self.available.notify_one();
     }
 
+    /// Transfer the last consumer borrow to a GPU completion callback.
+    pub(super) fn take_borrowed(&self) -> Option<T> {
+        self.state.lock().borrowed.take()
+    }
+
     pub(super) fn next<R>(
         &self,
         deadline: Option<Instant>,
@@ -136,6 +141,25 @@ mod tests {
         q.push(99);
         assert_eq!(q.next(Some(until), |_| None, |v| *v).0, None);
         assert!(Instant::now() < until);
+    }
+
+    #[test]
+    fn submitted_image_survives_dequeue_overflow_and_shutdown() {
+        let q = ImageQueue::new(1);
+        let held = Arc::new(7);
+        q.push(held.clone());
+        q.next(None, |_| None, |_| ());
+        let submitted = q.take_borrowed().unwrap();
+        assert!(q.take_borrowed().is_none());
+        for i in 0..6 {
+            q.push(Arc::new(i));
+        }
+        q.next(None, |_| None, |_| ());
+        q.close();
+        drop(q);
+        assert_eq!(Arc::strong_count(&held), 2);
+        drop(submitted);
+        assert_eq!(Arc::strong_count(&held), 1);
     }
 
     #[test]

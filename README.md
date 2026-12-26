@@ -10,14 +10,16 @@
 **The Quest client built for [AirFrameXR](https://github.com/jfbobier/AirFrameXR): wireless PC VR for NVIDIA cards, tuned end to
 end for performance.** One stream format, one streamer, nothing else to configure around.
 
-**Version 2.1.1 · Vulkan renderer.** For streams with reduced peripheral resolution, the client now matches the streamer's
+**Version 2.1.1 · Direct Vulkan video sampling.** Each eye reads the decoder buffer directly in one draw into
+its OpenXR image. Missing frames reuse the last stereo pair. For streams with reduced peripheral resolution, the client now matches the streamer's
 rounding and uses a more accurate inverse warp near the edges. Full-frame QP-map streams bypass the warp as before.
 The display thread now wakes when a decoded frame arrives. Tracking reuses one packet per poll.
 See [What was tested](#what-was-tested).
 
 To collect [Quest timings](AIRFRAMEXR_2_1.md#headset-telemetry), check **HMD** in the streamer footer and reconnect.
 Leave **PC** off for headset diagnostics alone. With the updated streamer, the game log's ten-second
-`headset ticks (quest)` line includes wait, decode, queue and CPU submission times.
+`headset ticks (quest)` line includes wait, decode, queue and CPU submission times, direct draws,
+buffer import failures, peak images in flight and GPU waits.
 
 <p align="center">
   <img src="QUEST_UI_panel_preview.png" alt="AirFrameXR lobby with connection status, Wi-Fi, height presets and last stream" width="420"><br>
@@ -26,18 +28,17 @@ Leave **PC** off for headset diagnostics alone. With the updated streamer, the g
 
 ## Why this client
 
-The AirFrameXR streamer does the heavy work on the PC: frame generation, foveated encoding, NVENC HEVC 10-bit. The headset has one
+The AirFrameXR streamer does the heavy work on the PC: frame generation, foveated encoding, 10-bit NVENC encoding. The headset has one
 job, which is to show that stream with as little delay and as little work as possible. The stock ALVR client is built to talk to
 many streamers and many headsets. This one is built for exactly one pairing, and drops everything else:
 
 - **Renderer rewritten in Vulkan.** The OpenGL ES / EGL renderer is gone. The OpenXR session uses `XR_KHR_vulkan_enable2`: the Quest
   runtime picks the device, and the decoder's `AHardwareBuffer` frames are imported straight into Vulkan images with an immutable
-  YCbCr sampler, in place of the old EGL image path. The old client was the reference, ported function by function; the deviations
-  are in [`QUEST_VULKAN_PORT.md`](QUEST_VULKAN_PORT.md). On a Quest 3 it is reactive (the author's report).
+  YCbCr sampler. [Vulkan rendering](QUEST_VULKAN_PORT.md) covers the direct shader, swapchains and image lifetime.
 - **Modern Meta platform.** OpenXR with the current Meta extensions, Android 14 target (SDK 34) and the current Horizon OS manifest
   (no hand, eye, face or body tracking permissions or features: only head and controllers are used). Quest only: the Pico, YVR, Lynx, HTC and ByteDance
   code, loaders and workarounds were removed, about 1,500 lines. The APK is **3.5 MB** (it was 26.6 MB).
-- **Colour from what the stream declares.** The AirFrameXR chain is HEVC Main10, BT.709, full range, SDR. The Quest's driver
+- **Colour from what the stream declares.** AirFrameXR uses 10-bit SDR with BT.709 full range. The Quest's driver
   suggests *narrow* range for that stream, so the YCbCr conversion is created as BT.709 full range and the old shader remap is gone.
 - **Aligned with AirFrameXR's field-of-view handling.** The streamer can tell the game a smaller field of view than the headset
   shows and can encode foveated, so the game renders and the encoder spends bits only where you look. The client reports the real
@@ -63,10 +64,14 @@ Point with either controller and use the trigger to select a control.
 
 ## What was tested
 
-The frame delivery and telemetry changes passed 27 client tests on Arch WSL, a 50,000-image queue stress test
+The direct renderer, frame delivery and telemetry changes passed 30 client tests on Arch WSL, a 50,000-image queue stress test
 and six packet exchanges against the streamer. Both normal and endpoint-test ARM64 APKs built and passed signature
 verification with the development key. Physical Quest timing, visual quality and recovery after a decoder error
 still need a headset run.
+
+A software Vulkan run exercised the direct shaders with synthetic RGBA and two-plane 10-bit BT.709 images.
+It checked independent swapchain indices, orientation, the stereo seam, frame reuse, foveation, both upscaler modes,
+blend and RGB/HSV keys. Android buffer import and Quest GPU cost still require a device.
 
 The 2.1.1 warp passed numerical checks against the streamer's C++ geometry and SPIR-V validation with upscaling on and off.
 The warp changes and the 2.1.0 lobby still need headset testing.
@@ -110,7 +115,7 @@ export JAVA_HOME=... ANDROID_HOME=~/Android/Sdk ANDROID_SDK_ROOT=~/Android/Sdk \
 cargo xtask build-client --release            # build/alvr_client_android/alvr_client_android.apk
 ```
 
-The SPIR-V of the staging shaders is committed; `alvr/graphics/resources/compile_staging_shaders.sh` regenerates it with the NDK's
+The repository includes the video shader SPIR-V. `alvr/graphics/resources/compile_stream_shaders.sh` regenerates it with the NDK's
 `glslc`. The app version (2.1.1, which cargo-apk turns into the Android `versionName`) is the `alvr_client_openxr` crate's version in
 `alvr/client_openxr/Cargo.toml`. The ALVR protocol version the streamer checks is `alvr_common`'s, still 20.14.1.
 

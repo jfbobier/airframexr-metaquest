@@ -59,7 +59,17 @@ impl VideoDecoderSource {
         self.get_frame_until(None).0
     }
 
-    /// The returned hardware buffer remains borrowed until the next request.
+    /// Move the last successful dequeue into the renderer's completion callback.
+    /// The C API keeps its original borrow-until-next-call semantics.
+    pub fn take_frame_owner(&mut self) -> impl Send + 'static {
+        #[cfg(target_os = "android")]
+        {
+            self.inner.take_frame_owner()
+        }
+    }
+
+    /// The returned hardware buffer remains borrowed until the next request
+    /// unless ownership is transferred with take_frame_owner.
     pub fn get_frame_until(
         &mut self,
         deadline: Option<std::time::Instant>,

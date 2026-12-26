@@ -1,9 +1,10 @@
+mod direct;
 mod lobby;
 mod panel;
 mod panel_state;
-mod staging;
 mod stream;
 
+pub use direct::{StreamDraw, StreamRenderer, MAX_FRAMES_IN_FLIGHT};
 pub use lobby::*;
 pub use panel::*;
 pub use panel_state::*;
@@ -46,12 +47,8 @@ fn projection_from_fov(fov: Fov) -> Mat4 {
     let c = (tanr + tanl) / (tanr - tanl);
     let d = (tanu + tand) / (tanu - tand);
 
-    // Deviation from the GLES backend: there the b and d components were flipped, to give the
-    // OpenGL runtime the bottom-left-origin image it expects (wgpu's GLES backend renders with a
-    // top-left origin). OpenXR Vulkan swapchains use the Vulkan convention (row 0 is the top) and
-    // wgpu's Vulkan backend already maps NDC y-up to it with a negative viewport, so the plain
-    // projection is the right one. NOT VERIFIED ON DEVICE: if the picture is upside down, this is
-    // the place.
+    // Keep NDC y-up here. The lobby uses wgpu's flipped viewport and
+    // stream.vert negates clip-space y for its positive Vulkan viewport.
     Mat4::from_cols(
         Vec4::new(a, 0.0, c, 0.0),
         Vec4::new(0.0, b, d, 0.0),
@@ -103,26 +100,6 @@ pub fn create_texture(device: &Device, resolution: UVec2, format: TextureFormat)
         dimension: TextureDimension::D2,
         format,
         usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    })
-}
-
-/// The stream staging texture. In the GLES backend it was a plain wgpu texture rendered through a
-/// GL framebuffer; here it is a plain wgpu texture rendered by the raw Vulkan staging pass, so it
-/// needs the render attachment usage (the Vulkan image gets COLOR_ATTACHMENT | SAMPLED).
-pub fn create_staging_texture(device: &Device, resolution: UVec2, format: TextureFormat) -> Texture {
-    device.create_texture(&TextureDescriptor {
-        label: Some("stream staging"),
-        size: Extent3d {
-            width: resolution.x,
-            height: resolution.y,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: TextureDimension::D2,
-        format,
-        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     })
 }

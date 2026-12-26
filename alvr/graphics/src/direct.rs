@@ -1,33 +1,19 @@
-//! Vulkan port of the GLES staging pass.
-//!
-//! GLES: the decoder's AHardwareBuffer is wrapped in an EGLImage, bound to a
-//! `GL_TEXTURE_EXTERNAL_OES` texture and drawn (YUV -> RGB done by the driver) with a full screen
-//! quad into one staging texture per eye (the left/right half of the stream frame). The staging
-//! textures are then sampled by the wgpu reprojection pass (`stream.rs`).
-//!
-//! Vulkan: wgpu cannot import an AHardwareBuffer nor use a YCbCr conversion sampler, so this pass
-//! is recorded with raw `ash` commands *inline in the wgpu command buffer* (`CommandEncoder::
-//! as_hal_mut` + `raw_handle`), right before the wgpu passes of the same frame. This keeps the GLES
-//! order of operations (staging pass first, then reprojection) and lets wgpu's own submission fence
-//! tell us when the imported buffer is no longer in use.
-//!
-//! Layout contract with wgpu: wgpu believes a staging texture is in its RESOURCE state (shader read
-//! only layout) whenever it is not sampling it; the raw render pass starts from UNDEFINED (the quad
-//! overwrites every texel, like the GLES pass which did not clear) and ends in
-//! SHADER_READ_ONLY_OPTIMAL, so wgpu never needs to transition it.
+//! Sample a MediaCodec hardware buffer directly in each OpenXR eye pass.
+//! wgpu owns the queue and completion callbacks. The raw Vulkan commands
+//! use only our imported image and OpenXR images, outside wgpu texture tracking.
 
-//! UNMEASURED performance hypothesis (not implemented): with the AHardwareBuffer now a sampled
-//! Vulkan image, the reprojection pass of `stream.rs` could sample it directly through the same
-//! immutable YCbCr sampler and this pass (one full-frame write and read per eye) would disappear.
-//! It was not done: it needs the YCbCr sampler inside the wgpu pipeline, which wgpu cannot express
-//! (raw pipeline for the whole reprojection shader), and it can only be justified by a measurement.
-//! This file is the 1:1 port of the GLES two-pass structure.
-
-use crate::GraphicsContext;
+use crate::{
+    stream::{push_constants, PUSH_CONSTANTS_SIZE},
+    GraphicsContext, StreamViewParams,
+};
 use alvr_common::{error, glam::UVec2};
-use ash::{android::external_memory_android_hardware_buffer as ahb_ext, vk};
+use alvr_session::PassthroughMode;
+use ash::{
+    android::external_memory_android_hardware_buffer as ahb_ext,
+    vk::{self, Handle},
+};
 use std::{
-    cell::RefCell,
+    collections::VecDeque,
     ffi::c_void,
     rc::Rc,
     sync::{
@@ -35,14 +21,13 @@ use std::{
         Arc,
     },
 };
-use wgpu::{hal::api, CommandEncoder, Maintain, Texture};
+use wgpu::{hal::api, Maintain};
 
-const VERTEX_SHADER: &[u8] = include_bytes!("../resources/staging_vertex.spv");
-const FRAGMENT_SHADER: &[u8] = include_bytes!("../resources/staging_fragment.spv");
+const VERTEX_SHADER: &[u8] = include_bytes!("../resources/stream.vert.spv");
+const FRAGMENT_SHADER: &[u8] = include_bytes!("../resources/stream.frag.spv");
 
-/// Frames whose imported buffers are still potentially in use by the GPU. When reached, the CPU
-/// waits (the GLES driver did the equivalent implicitly).
-const MAX_FRAMES_IN_FLIGHT: usize = 6;
+// Reserve room in ImageReader for the pending queue and the incoming image.
+pub const MAX_FRAMES_IN_FLIGHT: usize = 3;
 
 fn ck<T>(result: ash::prelude::VkResult<T>, what: &str) -> T {
     match result {
@@ -98,15 +83,6 @@ struct YcbcrState {
     descriptor_pool: vk::DescriptorPool,
 }
 
-#[derive(Clone, Copy)]
-struct YcbcrHandles {
-    conversion: vk::SamplerYcbcrConversion,
-    set_layout: vk::DescriptorSetLayout,
-    pipeline_layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
-    descriptor_pool: vk::DescriptorPool,
-}
-
 /// One imported decoder buffer, alive until the GPU is done with the frame that sampled it.
 struct FrameResources {
     id: u64,
@@ -116,48 +92,50 @@ struct FrameResources {
     descriptor_set: vk::DescriptorSet,
 }
 
-#[derive(Default)]
-struct Inner {
-    ycbcr: Option<YcbcrState>,
-    frames: Vec<FrameResources>,
-    next_id: u64,
-    last_recorded_id: Option<u64>,
+struct Target {
+    view: vk::ImageView,
+    framebuffer: vk::Framebuffer,
 }
 
-pub struct StagingRenderer {
-    context: Rc<GraphicsContext>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamDraw {
+    Fresh { in_flight: u32, waited: bool },
+    Clear,
+    Repeat,
+}
 
-    instance: ash::Instance,
+pub struct StreamRenderer {
+    context: Rc<GraphicsContext>,
     device: ash::Device,
     ahb_fn: ahb_ext::Device,
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     queue_family_index: u32,
 
     declared_full_range_bt709: bool,
-    target_format: vk::Format,
+    constants: Vec<f32>,
     extent: vk::Extent2D,
 
     render_pass: vk::RenderPass,
     vertex_module: vk::ShaderModule,
     fragment_module: vk::ShaderModule,
-    staging_views: [vk::ImageView; 2],
-    framebuffers: [vk::Framebuffer; 2],
 
-    // Keep the wgpu textures alive for as long as the raw views/framebuffers exist
-    _staging_textures: [Texture; 2],
-
-    // Completed submission id, advanced by wgpu's on_submitted_work_done callback
+    targets: [Vec<Target>; 2],
+    ycbcr: Option<YcbcrState>,
+    frames: VecDeque<(wgpu::SubmissionIndex, FrameResources)>,
+    next_id: u64,
     completed_id: Arc<AtomicU64>,
-    inner: RefCell<Inner>,
+    initialized: bool,
+    import_error_logged: bool,
 }
 
-impl StagingRenderer {
-    pub fn new(
+impl StreamRenderer {
+    pub(crate) fn from_swapchains(
         context: Rc<GraphicsContext>,
-        staging_textures: [Texture; 2],
-        target_format: wgpu::TextureFormat,
+        swapchain_textures: [Vec<u64>; 2],
+        target_format: u32,
         view_resolution: UVec2,
         declared_full_range_bt709: bool,
+        constants: Vec<f32>,
     ) -> Self {
         let (instance, device, queue_family_index, physical_device) = unsafe {
             context.device.as_hal::<api::Vulkan, _, _>(|device| {
@@ -174,46 +152,35 @@ impl StagingRenderer {
             unsafe { instance.get_physical_device_memory_properties(physical_device) };
         let ahb_fn = ahb_ext::Device::new(&instance, &device);
 
-        let target_format = wgpu_format_to_vk(target_format);
+        let target_format = vk::Format::from_raw(target_format as i32);
         let extent = vk::Extent2D {
             width: view_resolution.x,
             height: view_resolution.y,
         };
 
-        // Contents are fully overwritten by the quad (the GLES pass did not clear either)
+        // OpenXR supplies an acquired, waited image. Clear the uncovered
+        // border and leave the result in the runtime's color attachment layout.
         let attachments = [vk::AttachmentDescription::default()
             .format(target_format)
             .samples(vk::SampleCountFlags::TYPE_1)
-            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
             .store_op(vk::AttachmentStoreOp::STORE)
             .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
             .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
             .initial_layout(vk::ImageLayout::UNDEFINED)
-            .final_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
         let color_refs = [vk::AttachmentReference::default()
             .attachment(0)
             .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
         let subpasses = [vk::SubpassDescription::default()
             .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
             .color_attachments(&color_refs)];
-        let dependencies = [
-            // the previous frame may still be sampling the staging image
-            vk::SubpassDependency::default()
-                .src_subpass(vk::SUBPASS_EXTERNAL)
-                .dst_subpass(0)
-                .src_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
-                .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-                .src_access_mask(vk::AccessFlags::empty())
-                .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE),
-            // make the result visible to the wgpu reprojection pass
-            vk::SubpassDependency::default()
-                .src_subpass(0)
-                .dst_subpass(vk::SUBPASS_EXTERNAL)
-                .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-                .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
-                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ),
-        ];
+        let dependencies = [vk::SubpassDependency::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)];
         let render_pass = ck(
             unsafe {
                 device.create_render_pass(
@@ -242,122 +209,151 @@ impl StagingRenderer {
         let vertex_module = create_module(VERTEX_SHADER);
         let fragment_module = create_module(FRAGMENT_SHADER);
 
-        let mut staging_views = vec![];
-        let mut framebuffers = vec![];
-        for texture in &staging_textures {
-            let image = unsafe {
-                texture.as_hal::<api::Vulkan, _, _>(|texture| {
-                    texture
-                        .expect("the staging texture is not a Vulkan texture")
-                        .raw_handle()
+        let targets = swapchain_textures.map(|images| {
+            images
+                .into_iter()
+                .map(|handle| {
+                    let image = vk::Image::from_raw(handle);
+                    let view = ck(
+                        unsafe {
+                            device.create_image_view(
+                                &vk::ImageViewCreateInfo::default()
+                                    .image(image)
+                                    .view_type(vk::ImageViewType::TYPE_2D)
+                                    .format(target_format)
+                                    .subresource_range(color_range()),
+                                None,
+                            )
+                        },
+                        "vkCreateImageView (OpenXR)",
+                    );
+                    let views = [view];
+                    let framebuffer = ck(
+                        unsafe {
+                            device.create_framebuffer(
+                                &vk::FramebufferCreateInfo::default()
+                                    .render_pass(render_pass)
+                                    .attachments(&views)
+                                    .width(extent.width)
+                                    .height(extent.height)
+                                    .layers(1),
+                                None,
+                            )
+                        },
+                        "vkCreateFramebuffer",
+                    );
+                    Target { view, framebuffer }
                 })
-            };
-            let view = ck(
-                unsafe {
-                    device.create_image_view(
-                        &vk::ImageViewCreateInfo::default()
-                            .image(image)
-                            .view_type(vk::ImageViewType::TYPE_2D)
-                            .format(target_format)
-                            .subresource_range(color_range()),
-                        None,
-                    )
-                },
-                "vkCreateImageView (staging)",
-            );
-            let views = [view];
-            let framebuffer = ck(
-                unsafe {
-                    device.create_framebuffer(
-                        &vk::FramebufferCreateInfo::default()
-                            .render_pass(render_pass)
-                            .attachments(&views)
-                            .width(extent.width)
-                            .height(extent.height)
-                            .layers(1),
-                        None,
-                    )
-                },
-                "vkCreateFramebuffer",
-            );
-            staging_views.push(view);
-            framebuffers.push(framebuffer);
-        }
+                .collect()
+        });
 
         Self {
             context,
-            instance,
             device,
             ahb_fn,
             memory_properties,
             queue_family_index,
             declared_full_range_bt709,
-            target_format,
+            constants,
             extent,
             render_pass,
             vertex_module,
             fragment_module,
-            staging_views: staging_views.try_into().unwrap(),
-            framebuffers: framebuffers.try_into().unwrap(),
-            _staging_textures: staging_textures,
+            targets,
+            ycbcr: None,
+            frames: VecDeque::with_capacity(MAX_FRAMES_IN_FLIGHT),
+            next_id: 1,
             completed_id: Arc::new(AtomicU64::new(0)),
-            inner: RefCell::new(Inner {
-                next_id: 1,
-                ..Default::default()
-            }),
+            initialized: false,
+            import_error_logged: false,
         }
     }
 
-    /// Records the staging pass into the wgpu encoder, before any wgpu pass that samples the
-    /// staging textures. On an import failure the error is logged and the previous staging content
-    /// stays in use (the frame is repeated) instead of crashing the stream.
-    ///
-    /// # Safety
-    /// `hardware_buffer` must be a valid AHardwareBuffer that stays valid until this call returns.
-    pub unsafe fn record(&self, encoder: &mut CommandEncoder, hardware_buffer: *mut c_void) {
-        if hardware_buffer.is_null() {
-            return;
-        }
-
-        encoder.as_hal_mut::<api::Vulkan, _, _>(|encoder| {
-            let command_buffer = encoder
-                .expect("the wgpu command encoder is not a Vulkan encoder")
-                .raw_handle();
-
-            self.record_raw(command_buffer, hardware_buffer);
-        });
-    }
-
-    /// Call after the queue submission that contains the recorded staging pass.
-    /// Returns true when a new hardware buffer was successfully imported.
-    pub fn after_submit(&self) -> bool {
-        let recorded = self.inner.borrow_mut().last_recorded_id.take();
-        if let Some(id) = recorded {
-            let completed_id = Arc::clone(&self.completed_id);
-            self.context.queue.on_submitted_work_done(move || {
-                completed_id.fetch_max(id, Ordering::SeqCst);
-            });
-        }
-
-        // runs the completion callbacks
+    /// Release finished decoder images even on ticks with no new picture.
+    pub fn poll(&mut self) {
         self.context.device.poll(Maintain::Poll);
         self.reclaim_completed_frames();
-        recorded.is_some()
     }
 
-    fn reclaim_completed_frames(&self) {
-        let completed = self.completed_id.load(Ordering::SeqCst);
-        let mut inner = self.inner.borrow_mut();
+    pub fn wait_for_gpu(&mut self) {
+        self.context.device.poll(Maintain::Wait);
+        self.reclaim_completed_frames();
+    }
 
-        let Inner { ycbcr, frames, .. } = &mut *inner;
-        frames.retain(|frame| {
-            if frame.id <= completed {
-                unsafe { self.destroy_frame(ycbcr.as_ref(), frame) };
-                false
-            } else {
-                true
-            }
+    /// Acquire both swapchains only after importing the source successfully.
+    /// Return Clear on the first empty tick so the runtime has valid images.
+    ///
+    /// # Safety
+    /// The pointer must belong to the accompanying acquired Android Image.
+    /// Its owner must prevent decoder reuse until the owner is dropped.
+    pub unsafe fn render<L: Send + 'static>(
+        &mut self,
+        source: Option<(*mut c_void, L)>,
+        views: [StreamViewParams; 2],
+        passthrough: Option<&PassthroughMode>,
+        acquire: impl FnOnce() -> [u32; 2],
+    ) -> StreamDraw {
+        // The GPU may have finished while the display thread waited for
+        // MediaCodec. At capacity, wait only for the oldest image to retire.
+        if source.is_some() && self.frames.len() >= MAX_FRAMES_IN_FLIGHT {
+            self.poll();
+        }
+        let waited = source.is_some() && self.frames.len() >= MAX_FRAMES_IN_FLIGHT;
+        if waited {
+            let oldest = self.frames[0].0.clone();
+            self.context
+                .device
+                .poll(Maintain::WaitForSubmissionIndex(oldest));
+            self.reclaim_completed_frames();
+        }
+        let imported =
+            source.and_then(|(buffer, owner)| self.import(buffer).map(|frame| (frame, owner)));
+        if imported.is_none() && self.initialized {
+            return StreamDraw::Repeat;
+        }
+
+        let indices = acquire();
+        let mut encoder = self
+            .context
+            .device
+            .create_command_encoder(&Default::default());
+        encoder.as_hal_mut::<api::Vulkan, _, _>(|encoder| {
+            let cmd = encoder.expect("Vulkan encoder").raw_handle();
+            self.record(
+                cmd,
+                imported.as_ref().map(|(f, _)| f),
+                indices,
+                &views,
+                passthrough,
+            );
         });
+        let submission = self.context.queue.submit([encoder.finish()]);
+        self.initialized = true;
+
+        let Some((frame, owner)) = imported else {
+            return StreamDraw::Clear;
+        };
+        let id = frame.id;
+        self.frames.push_back((submission, frame));
+        let completed_id = Arc::clone(&self.completed_id);
+        self.context.queue.on_submitted_work_done(move || {
+            // VkDeviceMemory retains the allocation. The acquired Image also
+            // keeps MediaCodec from overwriting its contents during sampling.
+            drop(owner);
+            completed_id.fetch_max(id, Ordering::Release);
+        });
+        StreamDraw::Fresh {
+            in_flight: self.frames.len() as u32,
+            waited,
+        }
+    }
+
+    fn reclaim_completed_frames(&mut self) {
+        let completed = self.completed_id.load(Ordering::Acquire);
+        while self.frames.front().is_some_and(|(_, f)| f.id <= completed) {
+            let (_, frame) = self.frames.pop_front().unwrap();
+            unsafe { self.destroy_frame(self.ycbcr.as_ref(), &frame) };
+        }
     }
 
     unsafe fn destroy_frame(&self, ycbcr: Option<&YcbcrState>, frame: &FrameResources) {
@@ -373,12 +369,16 @@ impl StagingRenderer {
 
     unsafe fn destroy_ycbcr(&self, ycbcr: &YcbcrState) {
         // destroying the pool frees its sets
-        self.device.destroy_descriptor_pool(ycbcr.descriptor_pool, None);
+        self.device
+            .destroy_descriptor_pool(ycbcr.descriptor_pool, None);
         self.device.destroy_pipeline(ycbcr.pipeline, None);
-        self.device.destroy_pipeline_layout(ycbcr.pipeline_layout, None);
-        self.device.destroy_descriptor_set_layout(ycbcr.set_layout, None);
+        self.device
+            .destroy_pipeline_layout(ycbcr.pipeline_layout, None);
+        self.device
+            .destroy_descriptor_set_layout(ycbcr.set_layout, None);
         self.device.destroy_sampler(ycbcr.sampler, None);
-        self.device.destroy_sampler_ycbcr_conversion(ycbcr.conversion, None);
+        self.device
+            .destroy_sampler_ycbcr_conversion(ycbcr.conversion, None);
     }
 
     unsafe fn create_ycbcr_state(&self, key: YcbcrKey) -> YcbcrState {
@@ -409,8 +409,7 @@ impl StagingRenderer {
             "vkCreateSamplerYcbcrConversion",
         );
 
-        // The GLES external sampler was left at the texture defaults. Filters must match the
-        // chroma filter of the conversion.
+        // Match chroma and luma filters even without separate reconstruction support.
         let mut sampler_conversion_info =
             vk::SamplerYcbcrConversionInfo::default().conversion(conversion);
         let filter = chroma_filter(key.linear_chroma_filter);
@@ -448,9 +447,9 @@ impl StagingRenderer {
 
         let set_layouts = [set_layout];
         let push_constant_ranges = [vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::VERTEX)
+            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
             .offset(0)
-            .size(4)]; // view_idx
+            .size(PUSH_CONSTANTS_SIZE)];
         let pipeline_layout = ck(
             device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
@@ -461,6 +460,22 @@ impl StagingRenderer {
             "vkCreatePipelineLayout",
         );
 
+        let entries: Vec<_> = (0..self.constants.len() as u32)
+            .map(|id| {
+                vk::SpecializationMapEntry::default()
+                    .constant_id(id)
+                    .offset(id * 4)
+                    .size(4)
+            })
+            .collect();
+        let data: Vec<_> = self
+            .constants
+            .iter()
+            .flat_map(|f| f.to_ne_bytes())
+            .collect();
+        let spec = vk::SpecializationInfo::default()
+            .map_entries(&entries)
+            .data(&data);
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::VERTEX)
@@ -469,6 +484,7 @@ impl StagingRenderer {
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::FRAGMENT)
                 .module(self.fragment_module)
+                .specialization_info(&spec)
                 .name(c"main"),
         ];
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
@@ -515,12 +531,13 @@ impl StagingRenderer {
 
         let pool_sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .descriptor_count(MAX_FRAMES_IN_FLIGHT as u32 + 2)];
+            // A combined multi-planar sampler can consume up to three slots.
+            .descriptor_count(3 * MAX_FRAMES_IN_FLIGHT as u32)];
         let descriptor_pool = ck(
             device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
                     .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
-                    .max_sets(MAX_FRAMES_IN_FLIGHT as u32 + 2)
+                    .max_sets(MAX_FRAMES_IN_FLIGHT as u32)
                     .pool_sizes(&pool_sizes),
                 None,
             ),
@@ -538,21 +555,19 @@ impl StagingRenderer {
         }
     }
 
-    fn wait_for_gpu(&self) {
-        self.context.device.poll(Maintain::Wait);
-        self.reclaim_completed_frames();
+    // A broken decoder can fail every tick. Log once per streak and
+    // account for every failure in opt-in HMD telemetry.
+    fn log_import_failure(&mut self, message: std::fmt::Arguments<'_>) {
+        if !self.import_error_logged {
+            error!("{message}");
+            self.import_error_logged = true;
+        }
     }
 
-    unsafe fn record_raw(&self, command_buffer: vk::CommandBuffer, hardware_buffer: *mut c_void) {
-        self.reclaim_completed_frames();
-
-        // Bound the number of buffers kept alive; reaching this means the GPU is far behind.
-        // submitted-but-unfinished frames are only known to wgpu, so wait on its fence.
-        while self.inner.borrow().frames.len() >= MAX_FRAMES_IN_FLIGHT {
-            self.wait_for_gpu();
-            // after_submit() of the frames in flight already registered their callbacks
+    unsafe fn import(&mut self, hardware_buffer: *mut c_void) -> Option<FrameResources> {
+        if hardware_buffer.is_null() {
+            return None;
         }
-
         // 1. What did the decoder give us?
         let mut format_properties = vk::AndroidHardwareBufferFormatPropertiesANDROID::default();
         let mut buffer_properties =
@@ -561,14 +576,17 @@ impl StagingRenderer {
             hardware_buffer.cast::<vk::AHardwareBuffer>().cast_const(),
             &mut buffer_properties,
         ) {
-            error!("vkGetAndroidHardwareBufferPropertiesANDROID failed: {e:?}, repeating frame");
-            return;
+            self.log_import_failure(format_args!(
+                "vkGetAndroidHardwareBufferPropertiesANDROID failed: {e:?}, repeating frame"
+            ));
+            return None;
         }
         let allocation_size = buffer_properties.allocation_size;
         let memory_type_bits = buffer_properties.memory_type_bits;
 
         let linear_chroma_filter = format_properties.format_features.contains(
-            vk::FormatFeatureFlags::SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER,
+            vk::FormatFeatureFlags::SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER
+                | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
         );
         // The stream declares its own colour space (VUI: BT.709, full range; the NVENC conversion was
         // measured to match). GLES let the driver pick and fixed its limited-range guess in the
@@ -586,59 +604,59 @@ impl StagingRenderer {
             )
         };
         let key = YcbcrKey {
-            format: format_properties.format.as_raw(),
+            // VkExternalFormatANDROID requires an undefined VkFormat even
+            // when Android also reports an equivalent standard format.
+            format: if format_properties.external_format != 0 {
+                vk::Format::UNDEFINED.as_raw()
+            } else {
+                format_properties.format.as_raw()
+            },
             external_format: format_properties.external_format,
             model: model.as_raw(),
             range: range.as_raw(),
             x_chroma_offset: format_properties.suggested_x_chroma_offset.as_raw(),
             y_chroma_offset: format_properties.suggested_y_chroma_offset.as_raw(),
             components: [
-                format_properties.sampler_ycbcr_conversion_components.r.as_raw(),
-                format_properties.sampler_ycbcr_conversion_components.g.as_raw(),
-                format_properties.sampler_ycbcr_conversion_components.b.as_raw(),
-                format_properties.sampler_ycbcr_conversion_components.a.as_raw(),
+                format_properties
+                    .sampler_ycbcr_conversion_components
+                    .r
+                    .as_raw(),
+                format_properties
+                    .sampler_ycbcr_conversion_components
+                    .g
+                    .as_raw(),
+                format_properties
+                    .sampler_ycbcr_conversion_components
+                    .b
+                    .as_raw(),
+                format_properties
+                    .sampler_ycbcr_conversion_components
+                    .a
+                    .as_raw(),
             ],
             linear_chroma_filter,
         };
 
         // 2. (Re)build the conversion dependent objects if the format changed
-        let key_changed = self
-            .inner
-            .borrow()
-            .ycbcr
-            .as_ref()
-            .is_none_or(|state| state.key != key);
+        let key_changed = self.ycbcr.as_ref().is_none_or(|state| state.key != key);
         if key_changed {
             alvr_common::info!(
-                "Staging: decoder buffer format {key:?} (driver suggested model {:?} range {:?})",
+                "Direct: decoder buffer format {key:?} (driver suggested model {:?} range {:?})",
                 format_properties.suggested_ycbcr_model,
                 format_properties.suggested_ycbcr_range
             );
 
             // Frames in flight reference the old objects
             self.wait_for_gpu();
-            let mut inner = self.inner.borrow_mut();
-            if let Some(old) = inner.ycbcr.take() {
+            if let Some(old) = self.ycbcr.take() {
                 self.destroy_ycbcr(&old);
             }
-            inner.ycbcr = Some(self.create_ycbcr_state(key));
+            self.ycbcr = Some(self.create_ycbcr_state(key));
         }
-
         let (width, height) = describe_buffer(hardware_buffer);
+        let ycbcr = self.ycbcr.as_ref().unwrap();
 
-        let ycbcr = {
-            let inner = self.inner.borrow();
-            let state = inner.ycbcr.as_ref().unwrap();
-            YcbcrHandles {
-                conversion: state.conversion,
-                set_layout: state.set_layout,
-                pipeline_layout: state.pipeline_layout,
-                pipeline: state.pipeline,
-                descriptor_pool: state.descriptor_pool,
-            }
-        };
-
-        // 3. Import the buffer as a VkImage (what eglCreateImage + glEGLImageTargetTexture2D did)
+        // 3. Import this buffer with dedicated memory and a matching conversion view.
         let mut external_memory_info = vk::ExternalMemoryImageCreateInfo::default()
             .handle_types(vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID);
         let mut external_format_info =
@@ -665,8 +683,10 @@ impl StagingRenderer {
         let image = match self.device.create_image(&image_info, None) {
             Ok(image) => image,
             Err(e) => {
-                error!("vkCreateImage (AHardwareBuffer) failed: {e:?}, repeating frame");
-                return;
+                self.log_import_failure(format_args!(
+                    "vkCreateImage (AHardwareBuffer) failed: {e:?}, repeating frame"
+                ));
+                return None;
             }
         };
 
@@ -678,9 +698,11 @@ impl StagingRenderer {
                     .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
             });
         let Some(memory_type_index) = memory_type_index else {
-            error!("No memory type for the AHardwareBuffer, repeating frame");
+            self.log_import_failure(format_args!(
+                "No memory type for the AHardwareBuffer, repeating frame"
+            ));
             self.device.destroy_image(image, None);
-            return;
+            return None;
         };
 
         let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().image(image);
@@ -696,16 +718,20 @@ impl StagingRenderer {
         ) {
             Ok(memory) => memory,
             Err(e) => {
-                error!("vkAllocateMemory (AHardwareBuffer import) failed: {e:?}, repeating frame");
+                self.log_import_failure(format_args!(
+                    "vkAllocateMemory (AHardwareBuffer import) failed: {e:?}, repeating frame"
+                ));
                 self.device.destroy_image(image, None);
-                return;
+                return None;
             }
         };
         if let Err(e) = self.device.bind_image_memory(image, memory, 0) {
-            error!("vkBindImageMemory failed: {e:?}, repeating frame");
+            self.log_import_failure(format_args!(
+                "vkBindImageMemory failed: {e:?}, repeating frame"
+            ));
             self.device.destroy_image(image, None);
             self.device.free_memory(memory, None);
-            return;
+            return None;
         }
 
         let mut view_conversion_info =
@@ -721,10 +747,12 @@ impl StagingRenderer {
         ) {
             Ok(view) => view,
             Err(e) => {
-                error!("vkCreateImageView (AHardwareBuffer) failed: {e:?}, repeating frame");
+                self.log_import_failure(format_args!(
+                    "vkCreateImageView (AHardwareBuffer) failed: {e:?}, repeating frame"
+                ));
                 self.device.destroy_image(image, None);
                 self.device.free_memory(memory, None);
-                return;
+                return None;
             }
         };
 
@@ -736,11 +764,13 @@ impl StagingRenderer {
         ) {
             Ok(sets) => sets[0],
             Err(e) => {
-                error!("vkAllocateDescriptorSets failed: {e:?}, repeating frame");
+                self.log_import_failure(format_args!(
+                    "vkAllocateDescriptorSets failed: {e:?}, repeating frame"
+                ));
                 self.device.destroy_image_view(view, None);
                 self.device.destroy_image(image, None);
                 self.device.free_memory(memory, None);
-                return;
+                return None;
             }
         };
         // the sampler is immutable
@@ -756,124 +786,151 @@ impl StagingRenderer {
             &[],
         );
 
-        let mut inner = self.inner.borrow_mut();
-        let id = inner.next_id;
-        inner.next_id += 1;
-        inner.last_recorded_id = Some(id);
-        inner.frames.push(FrameResources {
+        self.import_error_logged = false;
+        let id = self.next_id;
+        self.next_id += 1;
+        Some(FrameResources {
             id,
             image,
             memory,
             view,
             descriptor_set,
-        });
-        drop(inner);
+        })
+    }
 
-        // 4. Record. Acquire the buffer from the producer (the decoder) keeping its contents.
-        let acquire_barrier = vk::ImageMemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::empty())
-            .dst_access_mask(vk::AccessFlags::SHADER_READ)
-            .old_layout(vk::ImageLayout::UNDEFINED)
-            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
-            .dst_queue_family_index(self.queue_family_index)
-            .image(image)
-            .subresource_range(color_range());
-        self.device.cmd_pipeline_barrier(
-            command_buffer,
-            vk::PipelineStageFlags::TOP_OF_PIPE,
-            vk::PipelineStageFlags::FRAGMENT_SHADER,
-            vk::DependencyFlags::empty(),
-            &[],
-            &[],
-            &[acquire_barrier],
-        );
-
-        // The two eyes, same order and same source as the GLES loop over the framebuffers
-        for (view_idx, framebuffer) in self.framebuffers.iter().enumerate() {
+    unsafe fn record(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        frame: Option<&FrameResources>,
+        indices: [u32; 2],
+        views: &[StreamViewParams; 2],
+        passthrough: Option<&PassthroughMode>,
+    ) {
+        if let Some(frame) = frame {
+            // ImageReader's synchronous acquire already waited on the producer.
+            let acquire_barrier = vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::empty())
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                .old_layout(vk::ImageLayout::GENERAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+                .dst_queue_family_index(self.queue_family_index)
+                .image(frame.image)
+                .subresource_range(color_range());
+            self.device.cmd_pipeline_barrier(
+                command_buffer,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[acquire_barrier],
+            );
+        }
+        let clear = [vk::ClearValue {
+            color: vk::ClearColorValue {
+                float32: [0., 0., 0., 1.],
+            },
+        }];
+        for (eye, index) in indices.into_iter().enumerate() {
+            let target = &self.targets[eye][index as usize];
             self.device.cmd_begin_render_pass(
                 command_buffer,
                 &vk::RenderPassBeginInfo::default()
                     .render_pass(self.render_pass)
-                    .framebuffer(*framebuffer)
+                    .framebuffer(target.framebuffer)
+                    .clear_values(&clear)
                     .render_area(vk::Rect2D {
                         offset: vk::Offset2D { x: 0, y: 0 },
                         extent: self.extent,
                     }),
                 vk::SubpassContents::INLINE,
             );
-            self.device.cmd_bind_pipeline(
-                command_buffer,
-                vk::PipelineBindPoint::GRAPHICS,
-                ycbcr.pipeline,
-            );
-            self.device.cmd_set_viewport(
-                command_buffer,
-                0,
-                &[vk::Viewport {
-                    x: 0.0,
-                    y: 0.0,
-                    width: self.extent.width as f32,
-                    height: self.extent.height as f32,
-                    min_depth: 0.0,
-                    max_depth: 1.0,
-                }],
-            );
-            self.device.cmd_set_scissor(
-                command_buffer,
-                0,
-                &[vk::Rect2D {
-                    offset: vk::Offset2D { x: 0, y: 0 },
-                    extent: self.extent,
-                }],
-            );
-            self.device.cmd_bind_descriptor_sets(
-                command_buffer,
-                vk::PipelineBindPoint::GRAPHICS,
-                ycbcr.pipeline_layout,
-                0,
-                &[descriptor_set],
-                &[],
-            );
-            self.device.cmd_push_constants(
-                command_buffer,
-                ycbcr.pipeline_layout,
-                vk::ShaderStageFlags::VERTEX,
-                0,
-                &(view_idx as i32).to_le_bytes(),
-            );
-            self.device.cmd_draw(command_buffer, 4, 1, 0, 0);
+            if let Some(frame) = frame {
+                let ycbcr = self.ycbcr.as_ref().unwrap();
+                self.device.cmd_bind_pipeline(
+                    command_buffer,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    ycbcr.pipeline,
+                );
+                self.device.cmd_set_viewport(
+                    command_buffer,
+                    0,
+                    &[vk::Viewport {
+                        x: 0.0,
+                        y: 0.0,
+                        width: self.extent.width as f32,
+                        height: self.extent.height as f32,
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    }],
+                );
+                self.device.cmd_set_scissor(
+                    command_buffer,
+                    0,
+                    &[vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: self.extent,
+                    }],
+                );
+                self.device.cmd_bind_descriptor_sets(
+                    command_buffer,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    ycbcr.pipeline_layout,
+                    0,
+                    &[frame.descriptor_set],
+                    &[],
+                );
+                self.device.cmd_push_constants(
+                    command_buffer,
+                    ycbcr.pipeline_layout,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    &push_constants(eye as u32, &views[eye], passthrough),
+                );
+                self.device.cmd_draw(command_buffer, 4, 1, 0, 0);
+            }
             self.device.cmd_end_render_pass(command_buffer);
+        }
+
+        if let Some(frame) = frame {
+            let release = vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_READ)
+                .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .src_queue_family_index(self.queue_family_index)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+                .image(frame.image)
+                .subresource_range(color_range());
+            self.device.cmd_pipeline_barrier(
+                command_buffer,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[release],
+            );
         }
     }
 }
 
-impl Drop for StagingRenderer {
+impl Drop for StreamRenderer {
     fn drop(&mut self) {
-        // Everything recorded so far has to be done before destroying what it uses
-        self.context.device.poll(Maintain::Wait);
-
-        let inner = self.inner.take();
+        self.wait_for_gpu();
         unsafe {
-            for frame in &inner.frames {
-                self.destroy_frame(inner.ycbcr.as_ref(), frame);
-            }
-            if let Some(ycbcr) = &inner.ycbcr {
+            if let Some(ycbcr) = &self.ycbcr {
                 self.destroy_ycbcr(ycbcr);
             }
-            for framebuffer in &self.framebuffers {
-                self.device.destroy_framebuffer(*framebuffer, None);
-            }
-            for view in &self.staging_views {
-                self.device.destroy_image_view(*view, None);
+            for target in self.targets.iter().flatten() {
+                self.device.destroy_framebuffer(target.framebuffer, None);
+                self.device.destroy_image_view(target.view, None);
             }
             self.device.destroy_render_pass(self.render_pass, None);
             self.device.destroy_shader_module(self.vertex_module, None);
-            self.device.destroy_shader_module(self.fragment_module, None);
+            self.device
+                .destroy_shader_module(self.fragment_module, None);
         }
-
-        let _ = &self.instance;
-        let _ = self.target_format;
     }
 }
 
@@ -891,14 +948,5 @@ fn chroma_filter(linear: bool) -> vk::Filter {
         vk::Filter::LINEAR
     } else {
         vk::Filter::NEAREST
-    }
-}
-
-fn wgpu_format_to_vk(format: wgpu::TextureFormat) -> vk::Format {
-    match format {
-        wgpu::TextureFormat::Rgba8UnormSrgb => vk::Format::R8G8B8A8_SRGB,
-        wgpu::TextureFormat::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
-        wgpu::TextureFormat::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
-        _ => panic!("Unsupported staging format: {format:?}"),
     }
 }

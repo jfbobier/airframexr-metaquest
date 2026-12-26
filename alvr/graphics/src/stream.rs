@@ -1,19 +1,10 @@
-use super::{staging::StagingRenderer, GraphicsContext, MAX_PUSH_CONSTANTS_SIZE};
+use super::{GraphicsContext, StreamRenderer, MAX_PUSH_CONSTANTS_SIZE};
 use alvr_common::{
     glam::{Mat4, UVec2, Vec3, Vec4},
     ViewParams,
 };
 use alvr_session::{FoveatedEncodingConfig, PassthroughMode, UpscalingConfig};
-use std::{collections::HashMap, ffi::c_void, iter, mem, rc::Rc};
-use wgpu::{
-    include_wgsl, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor,
-    BindGroupLayoutEntry, BindingResource, BindingType, Color, ColorTargetState, ColorWrites,
-    FragmentState, LoadOp, PipelineCompilationOptions, PipelineLayoutDescriptor, PrimitiveState,
-    PrimitiveTopology, PushConstantRange, RenderPass, RenderPassColorAttachment,
-    RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor, SamplerBindingType,
-    SamplerDescriptor, ShaderStages, StoreOp, TextureSampleType, TextureView,
-    TextureViewDescriptor, TextureViewDimension, VertexState,
-};
+use std::{collections::HashMap, mem, rc::Rc};
 
 const FLOAT_SIZE: u32 = mem::size_of::<f32>() as u32;
 const U32_SIZE: u32 = mem::size_of::<u32>() as u32;
@@ -27,7 +18,7 @@ const ALPHA_CONST_OFFSET: u32 = PASSTHROUGH_MODE_OFFSET + U32_SIZE;
 const CK_CHANNEL0_CONST_OFFSET: u32 = ALPHA_CONST_OFFSET + FLOAT_SIZE + U32_SIZE;
 const CK_CHANNEL1_CONST_OFFSET: u32 = CK_CHANNEL0_CONST_OFFSET + VEC4_SIZE;
 const CK_CHANNEL2_CONST_OFFSET: u32 = CK_CHANNEL1_CONST_OFFSET + VEC4_SIZE;
-const PUSH_CONSTANTS_SIZE: u32 = CK_CHANNEL2_CONST_OFFSET + VEC4_SIZE;
+pub(crate) const PUSH_CONSTANTS_SIZE: u32 = CK_CHANNEL2_CONST_OFFSET + VEC4_SIZE;
 
 const _: () = assert!(
     PUSH_CONSTANTS_SIZE <= MAX_PUSH_CONSTANTS_SIZE,
@@ -35,23 +26,36 @@ const _: () = assert!(
 );
 
 pub struct StreamViewParams {
-    pub swapchain_index: u32,
     pub input_view_params: ViewParams,
     pub output_view_params: ViewParams,
 }
 
-#[derive(Debug)]
-struct ViewObjects {
-    bind_group: BindGroup,
-    render_target: Vec<TextureView>,
-}
-
-pub struct StreamRenderer {
-    context: Rc<GraphicsContext>,
-    staging_renderer: StagingRenderer,
-    pipeline: RenderPipeline,
-    views_objects: [ViewObjects; 2],
-}
+// Entries are indexed by the GLSL specialization IDs in stream.frag.
+const SPECIALIZATION: [&str; 23] = [
+    "ENABLE_SRGB_CORRECTION",
+    "ENCODING_GAMMA",
+    "ENABLE_UPSCALING",
+    "UPSCALE_USE_EDGE_DIRECTION",
+    "UPSCALE_EDGE_THRESHOLD",
+    "UPSCALE_EDGE_SHARPNESS",
+    "ENABLE_FFE",
+    "EDGE_RATIO_X",
+    "EDGE_RATIO_Y",
+    "LO_BOUND_X",
+    "LO_BOUND_Y",
+    "HI_BOUND_X",
+    "HI_BOUND_Y",
+    "OFFSET_X",
+    "OFFSET_Y",
+    "SCALE_X",
+    "SCALE_Y",
+    "LEFT_CURVE_X",
+    "LEFT_CURVE_Y",
+    "RIGHT_CURVE_X",
+    "RIGHT_CURVE_Y",
+    "EYE_WIDTH",
+    "EYE_HEIGHT",
+];
 
 impl StreamRenderer {
     #[expect(clippy::too_many_arguments)]
@@ -67,34 +71,6 @@ impl StreamRenderer {
         encoding_gamma: f32,
         upscaling: Option<UpscalingConfig>,
     ) -> Self {
-        let device = &context.device;
-
-        let target_format = super::vk_format_to_wgpu(target_format);
-
-        let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: None,
-            entries: &[
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Texture {
-                        sample_type: TextureSampleType::Float { filterable: true },
-                        view_dimension: TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-
-        let shader_module = device.create_shader_module(include_wgsl!("../resources/stream.wgsl"));
-
         let mut constants = HashMap::new();
 
         constants.extend([
@@ -105,12 +81,12 @@ impl StreamRenderer {
             ("ENCODING_GAMMA".into(), encoding_gamma.into()),
         ]);
 
-        let staging_resolution = if let Some(foveated_encoding) = foveated_encoding {
-            let (staging_resolution, ffe_constants) =
+        let packed_resolution = if let Some(foveated_encoding) = foveated_encoding {
+            let (packed_resolution, ffe_constants) =
                 foveated_encoding_shader_constants(base_view_resolution, foveated_encoding);
             constants.extend(ffe_constants);
 
-            staging_resolution
+            packed_resolution
         } else {
             base_view_resolution
         };
@@ -133,248 +109,92 @@ impl StreamRenderer {
             ]);
         };
 
-        let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-            label: None,
-            // Note: Layout cannot be inferred because of a bug with push constants
-            layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
-                label: None,
-                bind_group_layouts: &[&bind_group_layout],
-                push_constant_ranges: &[PushConstantRange {
-                    stages: ShaderStages::VERTEX_FRAGMENT,
-                    range: 0..PUSH_CONSTANTS_SIZE,
-                }],
-            })),
-            vertex: VertexState {
-                module: &shader_module,
-                entry_point: None,
-                compilation_options: PipelineCompilationOptions {
-                    constants: &constants,
-                    zero_initialize_workgroup_memory: false,
-                },
-                buffers: &[],
-            },
-            primitive: PrimitiveState {
-                topology: PrimitiveTopology::TriangleStrip,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(FragmentState {
-                module: &shader_module,
-                entry_point: None,
-                compilation_options: PipelineCompilationOptions {
-                    constants: &constants,
-                    zero_initialize_workgroup_memory: false,
-                },
-                targets: &[Some(ColorTargetState {
-                    format: target_format,
-                    blend: None,
-                    write_mask: ColorWrites::ALL,
-                })],
-            }),
-            multiview: None,
-            cache: None,
-        });
-
-        let sampler = device.create_sampler(&SamplerDescriptor {
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-
-        let mut view_objects = vec![];
-        let mut staging_textures = vec![];
-        for target_swapchain in &swapchain_textures {
-            let staging_texture =
-                super::create_staging_texture(device, staging_resolution, target_format);
-
-            let bind_group = device.create_bind_group(&BindGroupDescriptor {
-                label: None,
-                layout: &bind_group_layout,
-                entries: &[
-                    BindGroupEntry {
-                        binding: 0,
-                        resource: BindingResource::TextureView(
-                            &staging_texture.create_view(&TextureViewDescriptor::default()),
-                        ),
-                    },
-                    BindGroupEntry {
-                        binding: 1,
-                        resource: BindingResource::Sampler(&sampler),
-                    },
-                ],
-            });
-
-            let render_target = super::create_vk_swapchain(
-                device,
-                target_swapchain,
-                target_view_resolution,
-                target_format,
-            );
-
-            view_objects.push(ViewObjects {
-                bind_group,
-                render_target,
-            });
-            staging_textures.push(staging_texture);
-        }
-
-        let staging_renderer = StagingRenderer::new(
-            Rc::clone(&context),
-            staging_textures.try_into().unwrap(),
-            target_format,
-            staging_resolution,
-            declared_full_range_bt709,
-        );
-
-        Self {
+        constants.insert("EYE_WIDTH".into(), packed_resolution.x as f64);
+        constants.insert("EYE_HEIGHT".into(), packed_resolution.y as f64);
+        let values = SPECIALIZATION.map(|name| constants.get(name).copied().unwrap_or(0.) as f32);
+        Self::from_swapchains(
             context,
-            staging_renderer,
-            pipeline,
-            views_objects: view_objects.try_into().unwrap(),
-        }
-    }
-
-    /// True if the submission staged a new image. Missing buffers and import
-    /// failures both reuse the previous staging textures.
-    ///
-    /// # Safety
-    /// A non-null `hardware_buffer` must point to a valid AHardwareBuffer.
-    pub unsafe fn render(
-        &self,
-        hardware_buffer: *mut c_void,
-        view_params: [StreamViewParams; 2],
-        passthrough: Option<&PassthroughMode>,
-    ) -> bool {
-        let mut encoder = self
-            .context
-            .device
-            .create_command_encoder(&Default::default());
-
-        // if hardware_buffer is available copy stream to staging texture. In GLES this was executed
-        // right away; here it is recorded first in the same command buffer, which keeps the order.
-        if !hardware_buffer.is_null() {
-            self.staging_renderer.record(&mut encoder, hardware_buffer);
-        }
-
-        for (view_idx, view_params) in view_params.iter().enumerate() {
-            let mut render_pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &self.views_objects[view_idx].render_target
-                        [view_params.swapchain_index as usize],
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: LoadOp::Clear(Color::BLACK),
-                        store: StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-
-            let input_fov = view_params.input_view_params.fov;
-
-            let tanl = f32::tan(input_fov.left);
-            let tanr = f32::tan(input_fov.right);
-            let tanu = f32::tan(input_fov.up);
-            let tand = f32::tan(input_fov.down);
-
-            let width = tanr - tanl;
-            let height = tanu - tand;
-            let quad_depth = 1000.0;
-
-            let output_mat4 = Mat4::from_translation(view_params.output_view_params.pose.position)
-                * Mat4::from_quat(view_params.output_view_params.pose.orientation);
-            let input_mat4 = Mat4::from_translation(view_params.input_view_params.pose.position)
-                * Mat4::from_quat(view_params.input_view_params.pose.orientation);
-
-            // The image is at z = -1.0, so we use tangents for the size
-            let model_mat =
-                Mat4::from_translation(Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: -quad_depth * 0.5,
-                }) * Mat4::from_scale(Vec3::new(quad_depth, quad_depth, quad_depth * 0.5))
-                    * Mat4::from_translation(Vec3::new(
-                        width / 2.0 + tanl,
-                        height / 2.0 + tand,
-                        -1.0,
-                    ))
-                    * Mat4::from_scale(Vec3::new(width, height, 1.));
-            let view_mat = output_mat4.inverse() * input_mat4;
-            let proj_mat = super::projection_from_fov(view_params.output_view_params.fov);
-
-            let transform = proj_mat * view_mat * model_mat;
-
-            let transform_bytes = transform.to_cols_array().map(f32::to_le_bytes);
-
-            render_pass.set_pipeline(&self.pipeline);
-            render_pass.set_push_constants(
-                ShaderStages::VERTEX_FRAGMENT,
-                TRANSFORM_CONST_OFFSET,
-                transform_bytes.as_flattened(),
-            );
-            render_pass.set_push_constants(
-                ShaderStages::VERTEX_FRAGMENT,
-                VIEW_INDEX_CONST_OFFSET,
-                &(view_idx as u32).to_le_bytes(),
-            );
-            render_pass.set_bind_group(0, &self.views_objects[view_idx].bind_group, &[]);
-            set_passthrough_push_constants(&mut render_pass, passthrough);
-            render_pass.draw(0..4, 0..1);
-        }
-
-        self.context.queue.submit(iter::once(encoder.finish()));
-
-        self.staging_renderer.after_submit()
+            swapchain_textures,
+            target_format,
+            target_view_resolution,
+            declared_full_range_bt709,
+            values.to_vec(),
+        )
     }
 }
 
-fn set_passthrough_push_constants(render_pass: &mut RenderPass, config: Option<&PassthroughMode>) {
+pub(crate) type PushConstants = [u8; PUSH_CONSTANTS_SIZE as usize];
+
+pub(crate) fn push_constants(
+    view_idx: u32,
+    view_params: &StreamViewParams,
+    config: Option<&PassthroughMode>,
+) -> PushConstants {
+    let input_fov = view_params.input_view_params.fov;
+
+    let tanl = f32::tan(input_fov.left);
+    let tanr = f32::tan(input_fov.right);
+    let tanu = f32::tan(input_fov.up);
+    let tand = f32::tan(input_fov.down);
+
+    let width = tanr - tanl;
+    let height = tanu - tand;
+    let quad_depth = 1000.0;
+
+    let output_mat4 = Mat4::from_translation(view_params.output_view_params.pose.position)
+        * Mat4::from_quat(view_params.output_view_params.pose.orientation);
+    let input_mat4 = Mat4::from_translation(view_params.input_view_params.pose.position)
+        * Mat4::from_quat(view_params.input_view_params.pose.orientation);
+
+    // The image is at z = -1.0, so we use tangents for the size
+    let model_mat = Mat4::from_translation(Vec3 {
+        x: 0.0,
+        y: 0.0,
+        z: -quad_depth * 0.5,
+    }) * Mat4::from_scale(Vec3::new(quad_depth, quad_depth, quad_depth * 0.5))
+        * Mat4::from_translation(Vec3::new(width / 2.0 + tanl, height / 2.0 + tand, -1.0))
+        * Mat4::from_scale(Vec3::new(width, height, 1.));
+    let view_mat = output_mat4.inverse() * input_mat4;
+    let proj_mat = super::projection_from_fov(view_params.output_view_params.fov);
+
+    let transform = proj_mat * view_mat * model_mat;
+
+    let transform_bytes = transform.to_cols_array().map(f32::to_le_bytes);
+    let mut bytes = [0; PUSH_CONSTANTS_SIZE as usize];
+    bytes[TRANSFORM_CONST_OFFSET as usize..VIEW_INDEX_CONST_OFFSET as usize]
+        .copy_from_slice(transform_bytes.as_flattened());
+    set_u32(&mut bytes, VIEW_INDEX_CONST_OFFSET, view_idx);
+    set_passthrough_push_constants(&mut bytes, config);
+    bytes
+}
+
+fn set_u32(bytes: &mut PushConstants, offset: u32, value: u32) {
+    bytes[offset as usize..offset as usize + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn set_passthrough_push_constants(bytes: &mut PushConstants, config: Option<&PassthroughMode>) {
     const DEG_TO_NORM: f32 = 1. / 360.;
 
-    fn set_u32(render_pass: &mut RenderPass, offset: u32, value: u32) {
-        render_pass.set_push_constants(ShaderStages::VERTEX_FRAGMENT, offset, &value.to_le_bytes());
+    fn set_float(bytes: &mut PushConstants, offset: u32, value: f32) {
+        set_u32(bytes, offset, value.to_bits());
     }
 
-    fn set_float(render_pass: &mut RenderPass, offset: u32, value: f32) {
-        render_pass.set_push_constants(ShaderStages::VERTEX_FRAGMENT, offset, &value.to_le_bytes());
-    }
-
-    fn set_vec4(render_pass: &mut RenderPass, offset: u32, value: Vec4) {
-        render_pass.set_push_constants(
-            ShaderStages::VERTEX_FRAGMENT,
-            offset,
-            &value.x.to_le_bytes(),
-        );
-        render_pass.set_push_constants(
-            ShaderStages::VERTEX_FRAGMENT,
-            offset + FLOAT_SIZE,
-            &value.y.to_le_bytes(),
-        );
-        render_pass.set_push_constants(
-            ShaderStages::VERTEX_FRAGMENT,
-            offset + 2 * FLOAT_SIZE,
-            &value.z.to_le_bytes(),
-        );
-        render_pass.set_push_constants(
-            ShaderStages::VERTEX_FRAGMENT,
-            offset + 3 * FLOAT_SIZE,
-            &value.w.to_le_bytes(),
-        );
+    fn set_vec4(bytes: &mut PushConstants, offset: u32, value: Vec4) {
+        let data = value.to_array().map(f32::to_le_bytes);
+        bytes[offset as usize..(offset + VEC4_SIZE) as usize].copy_from_slice(data.as_flattened());
     }
 
     match config {
         None => {
-            set_u32(render_pass, PASSTHROUGH_MODE_OFFSET, 0);
-            set_float(render_pass, ALPHA_CONST_OFFSET, 1.);
+            set_u32(bytes, PASSTHROUGH_MODE_OFFSET, 0);
+            set_float(bytes, ALPHA_CONST_OFFSET, 1.);
         }
         Some(PassthroughMode::Blend { threshold, .. }) => {
-            set_u32(render_pass, PASSTHROUGH_MODE_OFFSET, 0);
-            set_float(render_pass, ALPHA_CONST_OFFSET, 1. - threshold);
+            set_u32(bytes, PASSTHROUGH_MODE_OFFSET, 0);
+            set_float(bytes, ALPHA_CONST_OFFSET, 1. - threshold);
         }
         Some(PassthroughMode::RgbChromaKey(config)) => {
-            set_u32(render_pass, PASSTHROUGH_MODE_OFFSET, 1);
+            set_u32(bytes, PASSTHROUGH_MODE_OFFSET, 1);
 
             let norm = |v| v as f32 / 255.;
 
@@ -390,15 +210,15 @@ fn set_passthrough_push_constants(render_pass: &mut RenderPass, config: Option<&
             let range_vec =
                 thresh * Vec4::new(-up_feather, -down_feather, down_feather, up_feather);
 
-            set_vec4(render_pass, CK_CHANNEL0_CONST_OFFSET, red + range_vec);
-            set_vec4(render_pass, CK_CHANNEL1_CONST_OFFSET, green + range_vec);
-            set_vec4(render_pass, CK_CHANNEL2_CONST_OFFSET, blue + range_vec);
+            set_vec4(bytes, CK_CHANNEL0_CONST_OFFSET, red + range_vec);
+            set_vec4(bytes, CK_CHANNEL1_CONST_OFFSET, green + range_vec);
+            set_vec4(bytes, CK_CHANNEL2_CONST_OFFSET, blue + range_vec);
         }
         Some(PassthroughMode::HsvChromaKey(config)) => {
-            set_u32(render_pass, PASSTHROUGH_MODE_OFFSET, 2);
+            set_u32(bytes, PASSTHROUGH_MODE_OFFSET, 2);
 
             set_vec4(
-                render_pass,
+                bytes,
                 CK_CHANNEL0_CONST_OFFSET,
                 Vec4::new(
                     config.hue_start_max_deg,
@@ -409,7 +229,7 @@ fn set_passthrough_push_constants(render_pass: &mut RenderPass, config: Option<&
             );
 
             set_vec4(
-                render_pass,
+                bytes,
                 CK_CHANNEL1_CONST_OFFSET,
                 Vec4::new(
                     config.saturation_start_max,
@@ -420,7 +240,7 @@ fn set_passthrough_push_constants(render_pass: &mut RenderPass, config: Option<&
             );
 
             set_vec4(
-                render_pass,
+                bytes,
                 CK_CHANNEL2_CONST_OFFSET,
                 Vec4::new(
                     config.value_start_max,
@@ -507,6 +327,63 @@ pub fn compute_target_view_resolution(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn specialization_ids_match_the_fragment_shader() {
+        let shader = include_str!("../resources/stream.frag");
+        for (id, name) in SPECIALIZATION.iter().enumerate() {
+            assert!(shader.contains(&format!("layout(constant_id = {id}) const float {name} =")));
+        }
+        assert_eq!(
+            shader.matches("layout(constant_id").count(),
+            SPECIALIZATION.len()
+        );
+    }
+
+    #[test]
+    fn stereo_push_constants_match_the_shader_layout() {
+        let params = ViewParams {
+            fov: alvr_common::Fov {
+                left: -0.6,
+                right: 0.7,
+                up: 0.9,
+                down: -0.8,
+            },
+            ..Default::default()
+        };
+        let view = StreamViewParams {
+            input_view_params: params,
+            output_view_params: params,
+        };
+        let left = push_constants(0, &view, None);
+        let right = push_constants(
+            1,
+            &view,
+            Some(&PassthroughMode::Blend {
+                threshold: 0.75,
+                premultiplied_alpha: false,
+            }),
+        );
+        assert_eq!(left.len(), 128);
+        assert_eq!(&left[..64], &right[..64]);
+        assert_eq!(&left[64..68], &0u32.to_le_bytes());
+        assert_eq!(&right[64..68], &1u32.to_le_bytes());
+        assert_eq!(&left[72..76], &1f32.to_le_bytes());
+        assert_eq!(&right[72..76], &0.25f32.to_le_bytes());
+
+        let rgb = PassthroughMode::RgbChromaKey(alvr_session::RgbChromaKeyConfig {
+            red: 0,
+            green: 255,
+            blue: 0,
+            distance_threshold: 0,
+            feathering: 0.,
+        });
+        let keyed = push_constants(0, &view, Some(&rgb));
+        assert_eq!(&keyed[68..72], &1u32.to_le_bytes());
+        assert_eq!(&keyed[80..96], &[0; 16]);
+        assert_eq!(&keyed[96..112], &1f32.to_le_bytes().repeat(4));
+        assert_eq!(&keyed[112..128], &[0; 16]);
+    }
 
     #[test]
     fn packed_size_matches_streamer_at_rounding_boundaries() {
