@@ -12,7 +12,12 @@ end for performance.** One stream format, one streamer, nothing else to configur
 
 **Version 2.1.1 · Vulkan renderer.** For streams with reduced peripheral resolution, the client now matches the streamer's
 rounding and uses a more accurate inverse warp near the edges. Full-frame QP-map streams bypass the warp as before.
+The display thread now wakes when a decoded frame arrives. Tracking reuses one packet per poll.
 See [What was tested](#what-was-tested).
+
+To collect [Quest timings](AIRFRAMEXR_2_1.md#headset-telemetry), check **HMD** in the streamer footer and reconnect.
+Leave **PC** off for headset diagnostics alone. With the updated streamer, the game log's ten-second
+`headset ticks (quest)` line includes wait, decode, queue and CPU submission times.
 
 <p align="center">
   <img src="QUEST_UI_panel_preview.png" alt="AirFrameXR lobby with connection status, Wi-Fi, height presets and last stream" width="420"><br>
@@ -57,6 +62,11 @@ Point with either controller and use the trigger to select a control.
 - **Last stream** shows the negotiated size per eye and refresh rate, for example `2× 2912 × 2560 @ 90 Hz`. Select it for duration, codec, requested and received bitrate, and headset decode and queue timings.
 
 ## What was tested
+
+The frame delivery and telemetry changes passed 27 client tests on Arch WSL, a 50,000-image queue stress test
+and six packet exchanges against the streamer. Both normal and endpoint-test ARM64 APKs built and passed signature
+verification with the development key. Physical Quest timing, visual quality and recovery after a decoder error
+still need a headset run.
 
 The 2.1.1 warp passed numerical checks against the streamer's C++ geometry and SPIR-V validation with upscaling on and off.
 The warp changes and the 2.1.0 lobby still need headset testing.

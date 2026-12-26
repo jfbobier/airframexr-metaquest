@@ -4,7 +4,7 @@ use crate::{
 };
 use alvr_client_core::{
     video_decoder::{self, VideoDecoderConfig, VideoDecoderSource},
-    ClientCoreContext,
+    ClientCoreContext, DisplayTicks,
 };
 use alvr_common::{
     anyhow::Result,
@@ -17,7 +17,7 @@ use alvr_common::{
 use alvr_graphics::{
     compute_target_view_resolution, GraphicsContext, StreamRenderer, StreamViewParams,
 };
-use alvr_packets::{FaceData, RealTimeConfig, StreamConfig};
+use alvr_packets::{RealTimeConfig, StreamConfig, Tracking};
 use alvr_session::{
     ClientsideFoveationConfig, ClientsideFoveationMode, ClientsidePostProcessingConfig, CodecType,
     FoveatedEncodingConfig, MediacodecProperty, PassthroughMode, UpscalingConfig,
@@ -31,9 +31,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DECODER_MAX_TIMEOUT_MULTIPLIER: f32 = 0.8;
+// Preserve the original 80% ceiling and the remaining fifth for the renderer
+// even if xrWaitFrame returned late. Instants and XR times have different epochs.
+fn decoder_budget(period: Duration, until_display: Option<Duration>) -> Duration {
+    let reserve = period / 5;
+    until_display
+        .unwrap_or(period)
+        .min(period)
+        .saturating_sub(reserve)
+}
 
 pub struct ParsedStreamConfig {
+    pub headset_telemetry: bool,
     pub view_resolution: UVec2,
     pub refresh_rate_hint: f32,
     pub use_full_range: bool,
@@ -53,6 +62,7 @@ pub struct ParsedStreamConfig {
 impl ParsedStreamConfig {
     pub fn new(config: &StreamConfig) -> Self {
         Self {
+            headset_telemetry: config.negotiated_config.headset_telemetry == Some(true),
             view_resolution: config.negotiated_config.view_resolution,
             refresh_rate_hint: config.negotiated_config.refresh_rate_hint,
             use_full_range: config.negotiated_config.use_full_range,
@@ -96,11 +106,7 @@ pub struct StreamContext {
     height_offset_m: f32,
     swapchains: [xr::Swapchain<xr::Vulkan>; 2],
     last_good_view_params: [ViewParams; 2],
-    // display-tick counters for the streamer's "headset repeated" figure (AirFrameXR docs/MEASUREMENT_FIX_LOG.md): one count per render tick, whether it
-    // had a new frame; sent as one `va_ticks` line every 10 s (the line the visionOS client sends). Integers on the render thread: no lock, no allocation per tick.
-    tick_fresh: u32,
-    tick_none: u32,
-    tick_window_start: Instant,
+    ticks: DisplayTicks,
     input_thread: Option<JoinHandle<()>>,
     input_thread_running: Arc<RelaxedAtomic>,
     config: ParsedStreamConfig,
@@ -198,7 +204,7 @@ impl StreamContext {
             ],
             format,
             config.foveated_encoding_config.clone(),
-            true, // sRGB correction in the shader
+            true,                                        // sRGB correction in the shader
             config.use_full_range && !config.enable_hdr, // the stream declares BT.709 full range (SDR only); HDR keeps the driver's values like GLES
             config.encoding_gamma,
             config.upscaling.clone(),
@@ -237,9 +243,7 @@ impl StreamContext {
             height_offset_m,
             swapchains,
             last_good_view_params: [ViewParams::default(); 2],
-            tick_fresh: 0,
-            tick_none: 0,
-            tick_window_start: Instant::now(),
+            ticks: DisplayTicks::new(config.headset_telemetry),
             input_thread: None,
             input_thread_running,
             config,
@@ -251,6 +255,13 @@ impl StreamContext {
         this.update_reference_space();
 
         this
+    }
+
+    pub fn report_ticks(&mut self) {
+        if let Some(report) = self.ticks.report(Instant::now()) {
+            // The host recognizes this line and excludes it from error counts.
+            alvr_common::error!("va_ticks {report}");
+        }
     }
 
     pub fn uses_passthrough(&self) -> bool {
@@ -332,7 +343,9 @@ impl StreamContext {
             self.decoder = Some((config, source));
 
             self.core_context.set_decoder_input_callback(Box::new(
-                move |timestamp, buffer, kind| -> bool { sink.push_with_kind(timestamp, buffer, kind) },
+                move |timestamp, buffer, kind| -> bool {
+                    sink.push_with_kind(timestamp, buffer, kind)
+                },
             ));
         }
     }
@@ -346,18 +359,22 @@ impl StreamContext {
         &mut self,
         frame_interval: Duration,
         vsync_time: Duration,
-    ) -> (ProjectionLayerBuilder, Duration) {
-        let frame_poll_deadline = Instant::now()
-            + Duration::from_secs_f32(
-                frame_interval.as_secs_f32() * DECODER_MAX_TIMEOUT_MULTIPLIER,
-            );
-        let mut frame_result = None;
-        if let Some((_, source)) = &mut self.decoder {
-            while frame_result.is_none() && Instant::now() < frame_poll_deadline {
-                frame_result = source.get_frame();
-                thread::sleep(Duration::from_micros(500));
-            }
-        }
+    ) -> (ProjectionLayerBuilder<'_>, Duration) {
+        let (frame_result, drops, wait) = if let Some((_, source)) = &mut self.decoder {
+            let start = Instant::now();
+            let remaining = crate::xr_runtime_now(self.xr_session.instance())
+                .map(|now| vsync_time.saturating_sub(crate::from_xr_time(now)));
+            let deadline = start + decoder_budget(frame_interval, remaining);
+            let (frame, drops) = source.get_frame_until(Some(deadline));
+            let wait = if self.ticks.enabled() {
+                start.elapsed()
+            } else {
+                Duration::ZERO
+            };
+            (frame, drops, wait)
+        } else {
+            (None, Default::default(), Duration::ZERO)
+        };
 
         let (timestamp, view_params, buffer_ptr) =
             if let Some((timestamp, buffer_ptr)) = frame_result {
@@ -369,26 +386,6 @@ impl StreamContext {
             } else {
                 (vsync_time, self.last_good_view_params, ptr::null_mut())
             };
-
-        if buffer_ptr.is_null() {
-            self.tick_none += 1;
-        } else {
-            self.tick_fresh += 1;
-        }
-        let window = self.tick_window_start.elapsed();
-        if window >= Duration::from_secs(10) {
-            // errors are what the client forwards to the streamer's log whatever the log level (the host reads this line and keeps it out of its error count)
-            alvr_common::error!(
-                "va_ticks {{\"v\":1,\"client\":\"quest\",\"t\":{:.2},\"ticks\":{},\"fresh\":{},\"resubmit\":0,\"reprojected\":0,\"none\":{},\"drops\":0}}",
-                window.as_secs_f32(),
-                self.tick_fresh + self.tick_none,
-                self.tick_fresh,
-                self.tick_none
-            );
-            self.tick_fresh = 0;
-            self.tick_none = 0;
-            self.tick_window_start = Instant::now();
-        }
 
         let left_swapchain_idx = self.swapchains[0].acquire_image().unwrap();
         let right_swapchain_idx = self.swapchains[1].acquire_image().unwrap();
@@ -411,7 +408,7 @@ impl StreamContext {
         let openxr_display_time =
             Duration::max(timestamp, vsync_time.saturating_sub(Duration::from_secs(1)));
 
-        unsafe {
+        let fresh = unsafe {
             self.renderer.render(
                 buffer_ptr,
                 [
@@ -433,14 +430,19 @@ impl StreamContext {
         self.swapchains[0].release_image().unwrap();
         self.swapchains[1].release_image().unwrap();
 
-        if !buffer_ptr.is_null() {
-            if let Some(xr_now) = crate::xr_runtime_now(self.xr_session.instance()) {
-                self.core_context.report_submit(
-                    timestamp,
-                    vsync_time.saturating_sub(Duration::from_nanos(xr_now.as_nanos() as u64)),
-                );
+        let mut late = None;
+        let mut timings = None;
+        if fresh {
+            if let Some(now) = crate::xr_runtime_now(self.xr_session.instance()) {
+                let now = crate::from_xr_time(now);
+                late = Some(now > vsync_time);
+                timings = self
+                    .core_context
+                    .submit_with_timings(timestamp, vsync_time.saturating_sub(now));
             }
         }
+        self.ticks
+            .record(fresh, drops, wait, late, timings.as_ref());
 
         let rect = xr::Rect2Di {
             offset: xr::Offset2Di { x: 0, y: 0 },
@@ -518,9 +520,26 @@ fn stream_input_loop(
     let mut last_controller_poses = [Pose::default(); 2];
     let mut last_view_params = [ViewParams::default(); 2];
 
+    let mut packet = Tracking {
+        device_motions: Vec::with_capacity(3),
+        ..Default::default()
+    };
     let mut deadline = Instant::now();
     let frame_interval = Duration::from_secs_f32(1.0 / refresh_rate);
+    let poll_interval = frame_interval / 3;
     while running.value() {
+        // Pace failed tracking queries too. Never replay a backlog of missed
+        // polls after tracking resumes or sleep while holding the read lock.
+        thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        if !running.value() {
+            break;
+        }
+        deadline += poll_interval;
+        let now = Instant::now();
+        if deadline <= now {
+            deadline = now + poll_interval;
+        }
+
         let int_ctx = &*interaction_ctx.read();
         // Streaming related inputs are updated here. Make sure every input poll is done in this
         // thread
@@ -550,7 +569,9 @@ fn stream_input_loop(
             last_view_params = views;
         }
 
-        let mut device_motions = Vec::with_capacity(3);
+        packet.target_timestamp = now;
+        let device_motions = &mut packet.device_motions;
+        device_motions.clear();
 
         device_motions.push((*HEAD_ID, head_motion));
 
@@ -567,19 +588,32 @@ fn stream_input_loop(
             }
         }
 
-        core_ctx.send_tracking(
-            Duration::from_nanos(now.as_nanos() as u64),
-            device_motions,
-            [None, None],
-            FaceData::default(),
-        );
+        core_ctx.send_tracking_packet(&mut packet);
 
         let button_entries = interaction::update_buttons(&xr_session, &int_ctx.button_actions);
         if !button_entries.is_empty() {
             core_ctx.send_buttons(button_entries);
         }
+    }
+}
 
-        deadline += frame_interval / 3;
-        thread::sleep(deadline.saturating_duration_since(Instant::now()));
+#[cfg(test)]
+mod tests {
+    use super::decoder_budget;
+    use std::time::Duration;
+
+    #[test]
+    fn decoder_cannot_spend_the_render_reserve() {
+        let ms = Duration::from_millis;
+        for (remaining, budget) in [
+            (None, 8),
+            (Some(50), 8),
+            (Some(10), 8),
+            (Some(5), 3),
+            (Some(2), 0),
+            (Some(0), 0),
+        ] {
+            assert_eq!(decoder_budget(ms(10), remaining.map(ms)), ms(budget));
+        }
     }
 }

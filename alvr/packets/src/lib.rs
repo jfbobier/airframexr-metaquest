@@ -38,6 +38,13 @@ pub struct VideoStreamingCapabilitiesLegacy {
 pub struct VideoStreamingCapabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub airframexr_picture_kind: Option<u8>,
+    // Historical wire name for the streamer's single HMD checkbox.
+    #[serde(
+        default,
+        rename = "airframexr_visionos_telemetry",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub headset_telemetry: Option<bool>,
     pub default_view_resolution: UVec2,
     pub supported_refresh_rates: Vec<f32>, // todo rename
     pub microphone_sample_rate: u32,
@@ -96,6 +103,7 @@ pub fn decode_video_streaming_capabilities(
 
     Ok(VideoStreamingCapabilities {
         airframexr_picture_kind: picture::version(&caps_json),
+        headset_telemetry: caps_json["airframexr_visionos_telemetry"].as_bool(),
         default_view_resolution: legacy.default_view_resolution,
         supported_refresh_rates,
         microphone_sample_rate: legacy.microphone_sample_rate,
@@ -131,6 +139,13 @@ pub enum ClientConnectionResult {
 pub struct NegotiatedStreamingConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub airframexr_picture_kind: Option<u8>,
+    // Historical wire name for the streamer's single HMD checkbox.
+    #[serde(
+        default,
+        rename = "airframexr_visionos_telemetry",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub headset_telemetry: Option<bool>,
     pub view_resolution: UVec2,
     pub refresh_rate_hint: f32,
     pub game_audio_sample_rate: u32,
@@ -194,6 +209,7 @@ pub fn decode_stream_config(packet: &StreamConfigPacket) -> Result<StreamConfig>
         settings,
         negotiated_config: NegotiatedStreamingConfig {
             airframexr_picture_kind: picture::version(&negotiated_json),
+            headset_telemetry: negotiated_json["airframexr_visionos_telemetry"].as_bool(),
             view_resolution,
             refresh_rate_hint,
             game_audio_sample_rate,
@@ -436,6 +452,52 @@ impl RealTimeConfig {
                 .clientside_post_processing
                 .clone()
                 .into_option(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod headset_telemetry_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_offers_and_missing_or_malformed_replies_do_not_enable_detail() {
+        let legacy = VideoStreamingCapabilitiesLegacy {
+            default_view_resolution: [1920, 1824].into(),
+            supported_refresh_rates_plus_extra_data: vec![90., 100.],
+            microphone_sample_rate: 48000,
+        };
+        let mut caps = decode_video_streaming_capabilities(&legacy).unwrap();
+        assert_eq!(caps.headset_telemetry, None);
+        caps.headset_telemetry = Some(true);
+        let encoded = encode_video_streaming_capabilities(&caps).unwrap();
+        let decoded = decode_video_streaming_capabilities(&encoded).unwrap();
+        assert_eq!(decoded.headset_telemetry, Some(true));
+        assert_eq!(decoded.supported_refresh_rates, [90., 100.]);
+
+        let mut packet = StreamConfigPacket {
+            session: json::to_string(&SessionConfig::default()).unwrap(),
+            negotiated: String::new(),
+        };
+        for (field, expected) in [
+            ("true", Some(true)),
+            ("false", Some(false)),
+            ("1", None),
+            (r#""true""#, None),
+            ("null", None),
+            ("", None),
+        ] {
+            let mut negotiated = json::json!({
+                "view_resolution": [1920, 1824],
+                "refresh_rate_hint": 90.,
+                "game_audio_sample_rate": 48_000
+            });
+            if !field.is_empty() {
+                negotiated["airframexr_visionos_telemetry"] = json::from_str(field).unwrap();
+            }
+            packet.negotiated = negotiated.to_string();
+            let result = decode_stream_config(&packet).unwrap().negotiated_config;
+            assert_eq!(result.headset_telemetry, expected);
         }
     }
 }

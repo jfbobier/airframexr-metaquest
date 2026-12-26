@@ -203,6 +203,7 @@ fn connection_pipeline(
             streaming_capabilities: Some(
                 alvr_packets::encode_video_streaming_capabilities(&VideoStreamingCapabilities {
                     airframexr_picture_kind: Some(alvr_packets::picture::VERSION),
+                    headset_telemetry: cfg!(target_os = "android").then_some(true),
                     default_view_resolution: capabilities.default_view_resolution,
                     supported_refresh_rates: capabilities.refresh_rates,
                     microphone_sample_rate,

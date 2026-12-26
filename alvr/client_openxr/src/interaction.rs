@@ -404,7 +404,7 @@ pub fn update_buttons(
     xr_session: &xr::Session<xr::Vulkan>,
     button_actions: &HashMap<u64, ButtonAction>,
 ) -> Vec<ButtonEntry> {
-    let mut button_entries = Vec::with_capacity(2);
+    let mut button_entries = Vec::new();
     for (id, action) in button_actions {
         match action {
             ButtonAction::Binary(action) => {

@@ -235,14 +235,17 @@ impl StreamRenderer {
         }
     }
 
+    /// True if the submission staged a new image. Missing buffers and import
+    /// failures both reuse the previous staging textures.
+    ///
     /// # Safety
-    /// `hardware_buffer` must be a valid pointer to a ANativeWindowBuffer.
+    /// A non-null `hardware_buffer` must point to a valid AHardwareBuffer.
     pub unsafe fn render(
         &self,
         hardware_buffer: *mut c_void,
         view_params: [StreamViewParams; 2],
         passthrough: Option<&PassthroughMode>,
-    ) {
+    ) -> bool {
         let mut encoder = self
             .context
             .device
@@ -303,17 +306,13 @@ impl StreamRenderer {
 
             let transform = proj_mat * view_mat * model_mat;
 
-            let transform_bytes = transform
-                .to_cols_array()
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<u8>>();
+            let transform_bytes = transform.to_cols_array().map(f32::to_le_bytes);
 
             render_pass.set_pipeline(&self.pipeline);
             render_pass.set_push_constants(
                 ShaderStages::VERTEX_FRAGMENT,
                 TRANSFORM_CONST_OFFSET,
-                &transform_bytes,
+                transform_bytes.as_flattened(),
             );
             render_pass.set_push_constants(
                 ShaderStages::VERTEX_FRAGMENT,
@@ -327,7 +326,7 @@ impl StreamRenderer {
 
         self.context.queue.submit(iter::once(encoder.finish()));
 
-        self.staging_renderer.after_submit();
+        self.staging_renderer.after_submit()
     }
 }
 

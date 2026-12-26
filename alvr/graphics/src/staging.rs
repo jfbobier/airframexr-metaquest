@@ -329,8 +329,10 @@ impl StagingRenderer {
     }
 
     /// Call after the queue submission that contains the recorded staging pass.
-    pub fn after_submit(&self) {
-        if let Some(id) = self.inner.borrow_mut().last_recorded_id.take() {
+    /// Returns true when a new hardware buffer was successfully imported.
+    pub fn after_submit(&self) -> bool {
+        let recorded = self.inner.borrow_mut().last_recorded_id.take();
+        if let Some(id) = recorded {
             let completed_id = Arc::clone(&self.completed_id);
             self.context.queue.on_submitted_work_done(move || {
                 completed_id.fetch_max(id, Ordering::SeqCst);
@@ -340,6 +342,7 @@ impl StagingRenderer {
         // runs the completion callbacks
         self.context.device.poll(Maintain::Poll);
         self.reclaim_completed_frames();
+        recorded.is_some()
     }
 
     fn reclaim_completed_frames(&self) {

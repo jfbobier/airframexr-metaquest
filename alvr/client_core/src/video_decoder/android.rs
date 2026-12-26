@@ -1,13 +1,13 @@
 #[cfg(feature = "endpoint-test")]
 use super::picture_history::PictureHistory;
-use alvr_packets::picture::PictureKind;
-use super::VideoDecoderConfig;
+use super::{queue::ImageQueue, QueueDrops, VideoDecoderConfig};
 use alvr_common::{
     anyhow::{anyhow, bail, Context, Result},
     error, info,
-    parking_lot::{Condvar, Mutex},
-    warn, RelaxedAtomic, ToAny,
+    parking_lot::Mutex,
+    RelaxedAtomic, ToAny,
 };
+use alvr_packets::picture::PictureKind;
 use alvr_session::{CodecType, MediacodecPropType};
 use ndk::{
     hardware_buffer::HardwareBufferUsage,
@@ -20,13 +20,12 @@ use ndk::{
     },
 };
 use std::{
-    collections::VecDeque,
     ffi::c_void,
     ops::Deref,
     ptr,
-    sync::{Arc, Weak},
+    sync::{mpsc, Arc, Weak},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 struct FakeThreadSafe<T>(T);
@@ -53,7 +52,12 @@ unsafe impl Send for VideoDecoderSink {}
 
 impl VideoDecoderSink {
     // Block until the buffer has been written or timeout is reached. Returns false if timeout.
-    pub fn push_frame_nal(&mut self, timestamp: Duration, data: &[u8], _kind: PictureKind) -> Result<bool> {
+    pub fn push_frame_nal(
+        &mut self,
+        timestamp: Duration,
+        data: &[u8],
+        _kind: PictureKind,
+    ) -> Result<bool> {
         let Some(decoder) = &*self.inner.lock() else {
             // This might happen only during destruction
             return Ok(false);
@@ -92,7 +96,6 @@ impl VideoDecoderSink {
 struct QueuedImage {
     timestamp: Duration,
     image: Image,
-    in_use: bool,
 }
 unsafe impl Send for QueuedImage {}
 
@@ -102,7 +105,7 @@ pub struct VideoDecoderSource {
     history: Arc<Mutex<PictureHistory>>,
     running: Arc<RelaxedAtomic>,
     dequeue_thread: Option<JoinHandle<()>>,
-    image_queue: Arc<Mutex<VecDeque<QueuedImage>>>,
+    image_queue: Arc<ImageQueue<QueuedImage>>,
     config: VideoDecoderConfig,
     buffering_running_average: f32,
 }
@@ -111,53 +114,34 @@ unsafe impl Send for VideoDecoderSource {}
 
 impl VideoDecoderSource {
     // The application MUST finish using the returned buffer before calling this function again
-    pub fn dequeue_frame(&mut self) -> Option<(Duration, *mut c_void)> {
-        let mut image_queue_lock = self.image_queue.lock();
-
-        if let Some(queued_image) = image_queue_lock.front() {
-            if queued_image.in_use {
-                // image is released and ready to be reused by the decoder
-                image_queue_lock.pop_front();
-            }
-        }
-
-        // use running average to give more weight to recent samples
-        self.buffering_running_average = self.buffering_running_average
-            * self.config.buffering_history_weight
-            + image_queue_lock.len() as f32 * (1. - self.config.buffering_history_weight);
-        if self.buffering_running_average > self.config.max_buffering_frames as f32 {
-            // Android owns the buffering threshold. Only change the victim of a
-            // compulsory trim, after releasing the previously displayed image.
-            #[cfg(not(feature = "endpoint-test"))]
-            let index = 0;
-            #[cfg(feature = "endpoint-test")]
-            let index = if image_queue_lock.len() == 3 {
-                self.history.try_lock().map_or(0, |h| {
-                    h.victim([0, 1, 2].map(|i| image_queue_lock[i].timestamp))
-                })
-            } else {
-                0
-            };
-            image_queue_lock.remove(index);
-        }
-
-        if let Some(queued_image) = image_queue_lock.front_mut() {
-            queued_image.in_use = true;
-
-            Some((
-                queued_image.timestamp,
-                queued_image
-                    .image
-                    .hardware_buffer()
-                    .unwrap()
-                    .as_ptr()
-                    .cast(),
-            ))
-        } else {
-            // TODO: add back when implementing proper phase sync
-            //warn!("Video frame queue underflow!");
-            None
-        }
+    pub fn dequeue_frame(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> (Option<(Duration, *mut c_void)>, QueueDrops) {
+        self.image_queue.next(
+            deadline,
+            |pending| {
+                let weight = self.config.buffering_history_weight;
+                self.buffering_running_average =
+                    self.buffering_running_average * weight + pending.len() as f32 * (1. - weight);
+                if self.buffering_running_average <= self.config.max_buffering_frames {
+                    return None;
+                }
+                #[cfg(feature = "endpoint-test")]
+                if pending.len() == 3 {
+                    if let Some(history) = self.history.try_lock() {
+                        return Some(history.victim([0, 1, 2].map(|i| pending[i].timestamp)));
+                    }
+                }
+                Some(0)
+            },
+            |queued| {
+                (
+                    queued.timestamp,
+                    queued.image.hardware_buffer().unwrap().as_ptr().cast(),
+                )
+            },
+        )
     }
 }
 
@@ -221,50 +205,31 @@ fn decoder_lifecycle(
     frame_result_callback: Weak<impl Fn(Result<Duration>) + Send + Sync + 'static>,
     running: Arc<RelaxedAtomic>,
     decoder_sink: Arc<Mutex<Option<SharedMediaCodec>>>,
-    decoder_ready_notifier: Arc<Condvar>,
-    image_queue: Arc<Mutex<VecDeque<QueuedImage>>>,
+    decoder_ready: mpsc::Sender<()>,
+    image_queue: Arc<ImageQueue<QueuedImage>>,
     image_reader: &mut ImageReader,
 ) -> Result<()> {
-    // 2x: keep the target buffering in the middle of the max amount of queuable frames
-    let available_buffering_frames = (2. * config.max_buffering_frames).ceil() as usize;
-
     image_reader.set_image_listener(Box::new({
-        let image_queue = Arc::clone(&image_queue);
+        // The reader outlives the stream on Android. Never leave it holding
+        // the last hardware buffer or this connection's display queue.
+        let queue = Arc::downgrade(&image_queue);
         move |image_reader| {
-            let mut image_queue_lock = image_queue.lock();
-
-            // get_frame grants a borrow until the next dequeue. Never recycle that
-            // AHardwareBuffer on the ImageReader thread, even on a decode error.
-            let borrowed = usize::from(image_queue_lock.front().is_some_and(|q| q.in_use));
-
-            if image_queue_lock.len() > available_buffering_frames {
-                warn!("Video frame queue overflow!");
-                image_queue_lock.remove(borrowed);
-            }
-
+            let Some(queue) = queue.upgrade() else { return };
             match image_reader.acquire_next_image() {
                 Ok(AcquireResult::Image(image)) => {
                     let timestamp = Duration::from_nanos(image.timestamp().unwrap() as u64);
-
                     if let Some(callback) = frame_result_callback.upgrade() {
                         callback(Ok(timestamp));
                     }
-
-                    image_queue_lock.push_back(QueuedImage {
-                        timestamp,
-                        image,
-                        in_use: false,
-                    });
+                    queue.push(QueuedImage { timestamp, image });
                 }
                 Ok(e) => {
                     error!("ImageReader error: {e:?}");
-
-                    image_queue_lock.remove(borrowed);
+                    queue.discard(false);
                 }
                 Err(e) => {
                     error!("ImageReader error: {e}");
-
-                    image_queue_lock.truncate(borrowed);
+                    queue.discard(true);
                 }
             }
         }
@@ -329,13 +294,8 @@ fn decoder_lifecycle(
 
     let decoder = Arc::new(FakeThreadSafe(decoder));
 
-    {
-        let mut decoder_lock = decoder_sink.lock();
-
-        *decoder_lock = Some(Arc::clone(&decoder));
-
-        decoder_ready_notifier.notify_one();
-    }
+    *decoder_sink.lock() = Some(Arc::clone(&decoder));
+    decoder_ready.send(()).ok();
 
     let mut error_counter = 0;
     while running.value() {
@@ -385,17 +345,19 @@ pub fn video_decoder_split(
 ) -> Result<(VideoDecoderSink, VideoDecoderSource)> {
     let running = Arc::new(RelaxedAtomic::new(true));
     let decoder_sink = Arc::new(Mutex::new(None::<SharedMediaCodec>));
-    let decoder_ready_notifier = Arc::new(Condvar::new());
-    let image_queue = Arc::new(Mutex::new(VecDeque::<QueuedImage>::new()));
+    let (decoder_ready, ready_rx) = mpsc::channel();
+    const MAX_BUFFERING_FRAMES: usize = 10;
+    // One borrowed image and one incoming acquisition must always fit.
+    let limit =
+        ((2. * config.max_buffering_frames).ceil() as usize).clamp(1, MAX_BUFFERING_FRAMES - 2);
+    let image_queue = Arc::new(ImageQueue::new(limit));
 
     let dequeue_thread = thread::spawn({
         let config = config.clone();
         let running = Arc::clone(&running);
         let decoder_sink = Arc::clone(&decoder_sink);
-        let decoder_ready_notifier = Arc::clone(&decoder_ready_notifier);
         let image_queue = Arc::clone(&image_queue);
         move || {
-            const MAX_BUFFERING_FRAMES: usize = 10;
             let mut image_reader = match ImageReader::new_with_usage(
                 1,
                 1,
@@ -405,6 +367,7 @@ pub fn video_decoder_split(
             ) {
                 Ok(reader) => reader,
                 Err(e) => {
+                    image_queue.close();
                     frame_result_callback(Err(anyhow!("{e}")));
                     return;
                 }
@@ -418,29 +381,23 @@ pub fn video_decoder_split(
                 Arc::downgrade(&frame_result_callback),
                 running,
                 decoder_sink,
-                decoder_ready_notifier,
+                decoder_ready,
                 Arc::clone(&image_queue),
                 &mut image_reader,
             ) {
                 frame_result_callback(Err(e));
             }
 
-            image_queue.lock().clear();
+            image_queue.close();
             error!("FIXME: Leaking Imagereader!");
             Box::leak(Box::new(image_reader));
         }
     });
 
-    // Make sure the decoder is ready: we don't want to try to enqueue frame and lose them, to avoid
-    // image corruption.
-    {
-        let mut decoder_lock = decoder_sink.lock();
-
-        if decoder_lock.is_none() {
-            // No spurious wakeups
-            decoder_ready_notifier.wait(&mut decoder_lock);
-        }
-    }
+    // No input until setup succeeds. On either setup error the sender is
+    // dropped and the fatal-error callback requests a reconnect. Let the
+    // render thread process that event instead of waiting for a signal forever.
+    let _ = ready_rx.recv();
 
     #[cfg(feature = "endpoint-test")]
     let history = Arc::new(Mutex::new(PictureHistory::default()));

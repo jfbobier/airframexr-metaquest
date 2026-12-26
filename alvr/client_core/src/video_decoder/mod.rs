@@ -1,5 +1,8 @@
 #[cfg(target_os = "android")]
 mod android;
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+mod queue;
+pub use queue::QueueDrops;
 #[cfg(any(all(target_os = "android", feature = "endpoint-test"), test))]
 mod picture_history;
 
@@ -30,7 +33,12 @@ impl VideoDecoderSink {
     }
 
     #[allow(unused_variables)]
-    pub fn push_with_kind(&mut self, timestamp: Duration, nal: &[u8], kind: alvr_packets::picture::PictureKind) -> bool {
+    pub fn push_with_kind(
+        &mut self,
+        timestamp: Duration,
+        nal: &[u8],
+        kind: alvr_packets::picture::PictureKind,
+    ) -> bool {
         #[cfg(target_os = "android")]
         {
             alvr_common::show_err(self.inner.push_frame_nal(timestamp, nal, kind)).unwrap_or(false)
@@ -46,14 +54,25 @@ pub struct VideoDecoderSource {
 }
 
 impl VideoDecoderSource {
-    /// If a frame is available, return the timestamp and the AHardwareBuffer.
+    /// Release the previous borrow and poll without blocking (also used by the C API).
     pub fn get_frame(&mut self) -> Option<(Duration, *mut std::ffi::c_void)> {
+        self.get_frame_until(None).0
+    }
+
+    /// The returned hardware buffer remains borrowed until the next request.
+    pub fn get_frame_until(
+        &mut self,
+        deadline: Option<std::time::Instant>,
+    ) -> (Option<(Duration, *mut std::ffi::c_void)>, QueueDrops) {
         #[cfg(target_os = "android")]
         {
-            self.inner.dequeue_frame()
+            self.inner.dequeue_frame(deadline)
         }
         #[cfg(not(target_os = "android"))]
-        None
+        {
+            let _ = deadline;
+            (None, QueueDrops::default())
+        }
     }
 }
 

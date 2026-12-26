@@ -24,6 +24,7 @@ use alvr_common::{
     warn, ConnectionState, DeviceMotion, Fov, LifecycleState, Pose, ViewParams, HAND_LEFT_ID,
     HAND_RIGHT_ID, HEAD_ID,
 };
+pub use alvr_graphics::{HeightPresets, LastSession, HEIGHT_OFFSET_RANGE_CM};
 use alvr_packets::{
     BatteryInfo, ButtonEntry, ClientControlPacket, FaceData, RealTimeConfig,
     ReservedClientControlPacket, StreamConfig, Tracking, ViewsConfig,
@@ -37,9 +38,9 @@ use std::{
     time::Duration,
 };
 use storage::Config;
-pub use alvr_graphics::{HeightPresets, LastSession, HEIGHT_OFFSET_RANGE_CM};
 
 pub use logging_backend::init_logging;
+pub use statistics::ticks::DisplayTicks;
 
 pub fn height_presets() -> HeightPresets {
     Config::load().heights
@@ -254,27 +255,38 @@ impl ClientCoreContext {
     pub fn send_tracking(
         &self,
         poll_timestamp: Duration,
-        mut device_motions: Vec<(u64, DeviceMotion)>,
+        device_motions: Vec<(u64, DeviceMotion)>,
         hand_skeletons: [Option<[Pose; 26]>; 2],
         face_data: FaceData,
     ) {
+        self.send_tracking_packet(&mut Tracking {
+            target_timestamp: poll_timestamp,
+            device_motions,
+            hand_skeletons,
+            face_data,
+        });
+    }
+
+    /// Predict motions in place and serialize synchronously. The caller refills
+    /// the packet with the next poll's raw motions before sending it again.
+    pub fn send_tracking_packet(&self, packet: &mut Tracking) {
         dbg_client_core!("send_tracking");
 
+        // The wire timestamp remains the poll time. Both controllers and the
+        // head use one latency snapshot, even if a frame arrives mid-poll.
+        let poll_timestamp = packet.target_timestamp;
         let max_prediction = *self.connection_context.max_prediction.read();
-
-        let target_timestamp = if let Some(stats) =
-            &*self.connection_context.statistics_manager.lock()
-        {
-            poll_timestamp + Duration::min(stats.average_total_pipeline_latency(), max_prediction)
-        } else {
-            poll_timestamp
-        };
-
-        // Guarantee that sent timestamps never go backwards by sending the poll time
-        let reported_timestamp = poll_timestamp;
-
-        for (id, motion) in &mut device_motions {
-            let velocity_multiplier = *self.connection_context.velocities_multiplier.read();
+        let offsets = self
+            .connection_context
+            .statistics_manager
+            .lock()
+            .as_ref()
+            .map(|s| s.prediction_offsets(max_prediction));
+        let target_timestamp = poll_timestamp + offsets.unwrap_or_default().0;
+        let velocity_multiplier = *self.connection_context.velocities_multiplier.read();
+        let device_motions = &mut packet.device_motions;
+        let hand_skeletons = &packet.hand_skeletons;
+        for (id, motion) in device_motions.iter_mut() {
             motion.linear_velocity *= velocity_multiplier;
             motion.angular_velocity *= velocity_multiplier;
 
@@ -283,7 +295,7 @@ impl ClientCoreContext {
 
                 let mut head_pose_queue = self.connection_context.head_pose_queue.write();
 
-                head_pose_queue.push_back((reported_timestamp, motion.pose));
+                head_pose_queue.push_back((poll_timestamp, motion.pose));
 
                 while head_pose_queue.len() > 1024 {
                     head_pose_queue.pop_front();
@@ -293,11 +305,8 @@ impl ClientCoreContext {
                 // tracking rewrite protocol extension.
                 motion.linear_velocity = Vec3::ZERO;
                 motion.angular_velocity = Vec3::ZERO;
-            } else if let Some(stats) = &*self.connection_context.statistics_manager.lock() {
-                let tracker_timestamp = poll_timestamp
-                    + Duration::min(stats.tracker_prediction_offset(), max_prediction);
-
-                *motion = motion.predict(poll_timestamp, tracker_timestamp);
+            } else if let Some((_, tracker_offset)) = offsets {
+                *motion = motion.predict(poll_timestamp, poll_timestamp + tracker_offset);
             }
         }
 
@@ -328,17 +337,10 @@ impl ClientCoreContext {
         }
 
         if let Some(sender) = &mut *self.connection_context.tracking_sender.lock() {
-            sender
-                .send_header(&Tracking {
-                    target_timestamp: reported_timestamp,
-                    device_motions,
-                    hand_skeletons,
-                    face_data,
-                })
-                .ok();
+            sender.send_header(packet).ok();
 
             if let Some(stats) = &mut *self.connection_context.statistics_manager.lock() {
-                stats.report_input_acquired(reported_timestamp);
+                stats.report_input_acquired(poll_timestamp);
             }
         }
     }
@@ -386,13 +388,16 @@ impl ClientCoreContext {
             stats.report_compositor_start(timestamp);
         }
 
-        let mut head_pose = *self.connection_context.last_good_head_pose.read();
-        for (ts, pose) in &*self.connection_context.head_pose_queue.read() {
-            if *ts == timestamp {
-                head_pose = *pose;
-                break;
-            }
-        }
+        // Newest pose is at the back. A normal decode spans only a few polls.
+        let head_pose = self
+            .connection_context
+            .head_pose_queue
+            .read()
+            .iter()
+            .rev()
+            .find(|(ts, _)| *ts == timestamp)
+            .map(|(_, pose)| *pose)
+            .unwrap_or_else(|| *self.connection_context.last_good_head_pose.read());
         let view_params = self.connection_context.view_params.read();
 
         [
@@ -408,19 +413,32 @@ impl ClientCoreContext {
     }
 
     pub fn report_submit(&self, timestamp: Duration, vsync_queue: Duration) {
+        self.submit_with_timings(timestamp, vsync_queue);
+    }
+
+    /// Send the usual client statistics. Only return timings that include
+    /// a matched receive, decode and compositor start for this timestamp.
+    pub fn submit_with_timings(
+        &self,
+        timestamp: Duration,
+        vsync_queue: Duration,
+    ) -> Option<alvr_packets::ClientStatistics> {
         dbg_client_core!("report_submit");
 
-        if let Some(stats) = &mut *self.connection_context.statistics_manager.lock() {
-            stats.report_submit(timestamp, vsync_queue);
-
-            if let Some(sender) = &mut *self.connection_context.statistics_sender.lock() {
-                if let Some(stats) = stats.summary(timestamp) {
-                    sender.send_header(&stats).ok();
-                } else {
-                    warn!("Statistics summary not ready!");
-                }
-            }
+        let summary = self
+            .connection_context
+            .statistics_manager
+            .lock()
+            .as_mut()?
+            .report_submit(timestamp, vsync_queue);
+        let Some((stats, matched)) = summary else {
+            warn!("Statistics summary not ready!");
+            return None;
+        };
+        if let Some(sender) = &mut *self.connection_context.statistics_sender.lock() {
+            sender.send_header(&stats).ok();
         }
+        matched.then_some(stats)
     }
 }
 

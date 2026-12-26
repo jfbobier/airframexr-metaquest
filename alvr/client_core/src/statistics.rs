@@ -1,3 +1,5 @@
+pub(crate) mod ticks;
+
 use alvr_common::SlidingWindowAverage;
 use alvr_graphics::StreamReport;
 use alvr_packets::ClientStatistics;
@@ -208,7 +210,11 @@ impl StatisticsManager {
 
     // vsync_queue is the latency between this call and the vsync. it cannot be measured by ALVR and
     // should be reported by the VR runtime
-    pub fn report_submit(&mut self, target_timestamp: Duration, vsync_queue: Duration) {
+    pub fn report_submit(
+        &mut self,
+        target_timestamp: Duration,
+        vsync_queue: Duration,
+    ) -> Option<(ClientStatistics, bool)> {
         let now = Instant::now();
 
         if let Some(frame) = self
@@ -230,14 +236,15 @@ impl StatisticsManager {
             let vsync = now + vsync_queue;
             frame.client_stats.frame_interval = vsync.saturating_duration_since(self.prev_vsync);
             self.prev_vsync = vsync;
-        }
-    }
 
-    pub fn summary(&self, target_timestamp: Duration) -> Option<ClientStatistics> {
-        self.history_buffer
-            .iter()
-            .find(|frame| frame.client_stats.target_timestamp == target_timestamp)
-            .map(|frame| frame.client_stats.clone())
+            // Reuse the same history lookup for the outgoing packet and telemetry.
+            Some((
+                frame.client_stats.clone(),
+                frame.progress == FrameProgress::Picked,
+            ))
+        } else {
+            None
+        }
     }
 
     // latency used for head prediction
@@ -245,17 +252,49 @@ impl StatisticsManager {
         self.total_pipeline_latency_average.get_average()
     }
 
-    // latency used for controllers/trackers prediction
-    pub fn tracker_prediction_offset(&self) -> Duration {
-        self.total_pipeline_latency_average
-            .get_average()
-            .saturating_sub(self.steamvr_pipeline_latency)
+    pub fn prediction_offsets(&self, limit: Duration) -> (Duration, Duration) {
+        let latency = self.average_total_pipeline_latency();
+        let tracker = latency.saturating_sub(self.steamvr_pipeline_latency);
+        (latency.min(limit), tracker.min(limit))
     }
 }
 
 #[cfg(test)]
 mod report_tests {
     use super::*;
+
+    #[test]
+    fn controllers_subtract_pipeline_latency_before_clamping() {
+        let ms = Duration::from_millis;
+        let mut m = StatisticsManager::new(1, ms(10), 1.0);
+        assert_eq!(m.prediction_offsets(ms(20)), (ms(0), ms(0)));
+        m.total_pipeline_latency_average.submit_sample(ms(25));
+        assert_eq!(m.prediction_offsets(ms(20)), (ms(20), ms(15)));
+        m.total_pipeline_latency_average.submit_sample(ms(50));
+        assert_eq!(m.prediction_offsets(ms(20)), (ms(20), ms(20)));
+    }
+
+    #[test]
+    fn only_matched_timings_are_eligible_for_the_debug_window() {
+        let mut m = StatisticsManager::new(8, Duration::ZERO, 0.);
+        for i in 1..=4 {
+            let t = Duration::from_millis(i);
+            m.report_input_acquired(t);
+            if i != 1 {
+                m.report_video_packet_received(t, 1200);
+            }
+            if i != 2 {
+                m.report_frame_decoded(t);
+            }
+            if i != 3 {
+                m.report_compositor_start(t);
+            }
+            let (stats, matched) = m.report_submit(t, Duration::ZERO).unwrap();
+            assert_eq!(stats.target_timestamp, t);
+            assert_eq!(matched, i == 4);
+        }
+        assert!(m.report_submit(Duration::ZERO, Duration::ZERO).is_none());
+    }
 
     #[test]
     fn a_short_stream_or_an_empty_stream_has_no_average() {

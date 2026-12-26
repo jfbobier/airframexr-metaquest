@@ -461,6 +461,9 @@ pub fn entry_point() {
                     )
                     .unwrap();
             }
+            if let Some(stream) = &mut stream_context {
+                stream.report_ticks();
+            }
         }
     }
 
